@@ -102,6 +102,7 @@ namespace BcpLanCoop
         private float _lastCursorSendTime;
         private float _lastCursorKeepaliveTime;
         private Vector2 _lastSentCursorWorld = Vector2.negativeInfinity;
+        private bool _lastSentCursorHidden;
 
         private Texture2D[] _remoteCursorFrames;
         private int[] _remoteCursorSeq;
@@ -235,6 +236,12 @@ namespace BcpLanCoop
         public static bool IsOverlayBlockingKeyboard()
         {
             return IsUiTextFieldFocused();
+        }
+
+        public static bool IsOverlayTextFieldFocused()
+        {
+            CoopSession s = Instance;
+            return s != null && s.ShowWindow && GUIUtility.keyboardControl != 0;
         }
 
         public bool IsTargetUnlockedByHost(ATargetInfo target)
@@ -652,6 +659,7 @@ namespace BcpLanCoop
             _knownLinks.Clear();
             _lastSentGhosts.Clear();
             _lastSentCursorWorld = Vector2.negativeInfinity;
+            _lastSentCursorHidden = false;
 
             List<string> unlockedTargets = null;
             List<string> unlockedPackages = null;
@@ -764,6 +772,7 @@ namespace BcpLanCoop
             _knownLinks.Clear();
             _lastSentGhosts.Clear();
             _lastSentCursorWorld = Vector2.negativeInfinity;
+            _lastSentCursorHidden = false;
             ForcedSteelTrackMode = BuildTrackMode.Auto;
 
             if (IsClient || Transport.Role == CoopRole.None)
@@ -1233,6 +1242,7 @@ namespace BcpLanCoop
                                     jm.AbortMove();
                                 }
                                 bc.RemoveLink(match, false);
+                                match.DestroyElement(false);
                                 changed = true;
                             }
                             RemoveFromKnownLinks(rem);
@@ -1572,7 +1582,10 @@ namespace BcpLanCoop
                     ? (int)SingletonInitializationBehaviour<LevelController>.instance.currentDifficulty
                     : 0;
 
-                if (targetState == lsm.state && !reset && (targetState != LevelState.Drive || currentDiff == difficulty))
+                bool targetIsBuild = targetState == LevelState.Build || targetState == LevelState.BuildWithPortals;
+                bool currentIsBuild = lsm.state == LevelState.Build || lsm.state == LevelState.BuildWithPortals;
+                bool sameState = targetState == lsm.state || (targetIsBuild && currentIsBuild);
+                if (sameState && !reset && (targetState != LevelState.Drive || currentDiff == difficulty))
                 {
                     return;
                 }
@@ -1840,8 +1853,9 @@ namespace BcpLanCoop
 
             if (!IsInPlayableLevel() || !SingletonInitializationBehaviour<BridgeController>.DoesSingletonInstanceExist())
             {
-                if (_lastSentCursorWorld != Vector2.negativeInfinity)
+                if (!_lastSentCursorHidden)
                 {
+                    _lastSentCursorHidden = true;
                     _lastSentCursorWorld = Vector2.negativeInfinity;
                     _lastCursorKeepaliveTime = Time.unscaledTime;
                     Transport.Send(PacketCodec.BuildCursorPos(0f, 0f, false, GetEffectivePlayerName()));
@@ -1866,6 +1880,7 @@ namespace BcpLanCoop
                 return;
             }
 
+            _lastSentCursorHidden = false;
             _lastSentCursorWorld = world2;
             _lastCursorKeepaliveTime = Time.unscaledTime;
             Transport.Send(PacketCodec.BuildCursorPos(world2.x, world2.y, true, GetEffectivePlayerName()));

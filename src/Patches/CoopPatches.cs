@@ -276,6 +276,7 @@ namespace BcpLanCoop.Patches
         {
             if (isLoading) return;
             if (type != BridgeLinkType.Steel) return;
+            if (trackMode != BuildTrackMode.Auto) return;
             if (CoopSession.ForcedSteelTrackMode == BuildTrackMode.Auto) return;
             if (CoopSession.IsApplyingAutoStrut) return;
 
@@ -365,6 +366,7 @@ namespace BcpLanCoop.Patches
         [HarmonyPrefix]
         private static bool PortalInputActions_KeyboardButton_Prefix(string key)
         {
+            if (CoopSession.IsOverlayTextFieldFocused()) return false;
             return !ShouldBlockDefaultNumberHotkey(key);
         }
 
@@ -372,6 +374,7 @@ namespace BcpLanCoop.Patches
         [HarmonyPrefix]
         private static bool IngameInputActions_KeyboardButton_Prefix(string key)
         {
+            if (CoopSession.IsOverlayTextFieldFocused()) return false;
             return !ShouldBlockDefaultNumberHotkey(key);
         }
     }

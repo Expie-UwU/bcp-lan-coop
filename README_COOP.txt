@@ -1,5 +1,5 @@
 =====================================================================
-  Bridge Constructor Portal - LAN Co-op Mod v1.7.2 (BepInEx 6 Mono)
+  Bridge Constructor Portal - LAN Co-op Mod v1.7.3 (BepInEx 6 Mono)
 =====================================================================
 
 Install:
@@ -20,7 +20,7 @@ How to play via LAN / Radmin VPN / ZeroTier:
   - Portal / Test / Drive modes, simulation speed (1x/2x/3x/5x),
     bridge parts, live cursor & preview links sync in real time.
 
-Controls & Features (v1.7.2):
+Controls & Features (v1.7.3):
 - Hotkeys 1 / 2 / 3 in Build mode:
     1 = Construction (Steel without road)
     2 = Road (Steel with deck/track)
