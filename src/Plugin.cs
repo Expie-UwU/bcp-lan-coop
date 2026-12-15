@@ -13,7 +13,7 @@ namespace BcpLanCoop
     {
         public const string PluginGuid = "com.antigravity.bcplancoop";
         public const string PluginName = "BCP LAN Co-op";
-        public const string PluginVersion = "1.7.1";
+        public const string PluginVersion = "1.7.2";
 
         public static ManualLogSource Log;
 

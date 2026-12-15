@@ -137,7 +137,7 @@ namespace BcpLanCoop
                 string id = System.Text.Encoding.ASCII.GetString(data, pos, 4);
                 int chunkSize = BitConverter.ToInt32(data, pos + 4);
                 int dataStart = pos + 8;
-                if (chunkSize < 0 || dataStart + chunkSize > declaredEnd)
+                if (chunkSize < 0 || (long)dataStart + chunkSize > declaredEnd)
                 {
                     break;
                 }
@@ -178,7 +178,7 @@ namespace BcpLanCoop
                             string subId = System.Text.Encoding.ASCII.GetString(data, subPos, 4);
                             int subSize = BitConverter.ToInt32(data, subPos + 4);
                             int subData = subPos + 8;
-                            if (subSize < 0 || subData + subSize > listEnd) break;
+                            if (subSize < 0 || (long)subData + subSize > listEnd) break;
 
                             if (subId == "icon")
                             {
@@ -408,13 +408,19 @@ namespace BcpLanCoop
 
             if (width <= 0) width = fallbackW;
             bool bottomUp = rawHeight >= 0;
-            int absRawHeight = rawHeight < 0 ? -rawHeight : rawHeight;
-            int height = absRawHeight / 2;
+            long absRawHeight = rawHeight < 0 ? -(long)rawHeight : (long)rawHeight;
+            int height = (int)Math.Min(513L, absRawHeight / 2L);
             if (height <= 0) height = fallbackH;
 
             if (width <= 0 || height <= 0 || width > 512 || height > 512)
             {
                 error = "Unsupported DIB dimensions";
+                return false;
+            }
+
+            if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 24 && bpp != 32)
+            {
+                error = "Unsupported DIB bpp: " + bpp;
                 return false;
             }
 
@@ -439,13 +445,14 @@ namespace BcpLanCoop
             int andStride = ((width + 31) / 32) * 4;
             int andOffset = pixelOffset + xorSize;
 
-            if (pixelOffset + xorSize > offset + len)
+            long dibEnd = (long)offset + len;
+            if ((long)pixelOffset + xorSize > dibEnd)
             {
                 error = "Truncated DIB pixel buffer";
                 return false;
             }
 
-            bool hasAndMask = andOffset + andStride * height <= offset + len;
+            bool hasAndMask = (long)andOffset + (long)andStride * height <= dibEnd;
             Color32[] pixels = new Color32[width * height];
             bool anyNonZeroAlpha = false;
 

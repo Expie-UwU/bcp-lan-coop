@@ -30,7 +30,7 @@ namespace BcpLanCoop.Net
         private readonly object _sendLock = new object();
 
         private TcpListener _listener;
-        private TcpClient _peerClient;
+        private volatile TcpClient _peerClient;
         private NetworkStream _peerStream;
         private Thread _acceptThread;
         private Thread _recvThread;

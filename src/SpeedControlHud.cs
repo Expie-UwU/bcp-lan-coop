@@ -59,7 +59,7 @@ namespace BcpLanCoop
 
             if (!SingletonInitializationBehaviour<LevelStateManager>.DoesSingletonInstanceExist())
             {
-                if (_root != null)
+                if (_root != null || _dropdownObj != null)
                 {
                     Destroy();
                 }

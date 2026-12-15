@@ -1232,8 +1232,7 @@ namespace BcpLanCoop
                                 {
                                     jm.AbortMove();
                                 }
-                                bc.RemoveLink(match, true);
-                                match.DestroyElement(false);
+                                bc.RemoveLink(match, false);
                                 changed = true;
                             }
                             RemoveFromKnownLinks(rem);
