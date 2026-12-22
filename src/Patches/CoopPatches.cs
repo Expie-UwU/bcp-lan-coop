@@ -22,7 +22,7 @@ namespace BcpLanCoop.Patches
         {
             CoopSession session = CoopSession.Instance;
             ATargetInfo info = target as ATargetInfo;
-            if (session != null && session.IsClient && info != null)
+            if (session != null && session.IsClient && session.IsConnected && info != null)
             {
                 __result = session.IsTargetUnlockedByHost(info);
             }
@@ -33,7 +33,7 @@ namespace BcpLanCoop.Patches
         private static void TargetProfile_IsLevelPackageUnlocked_Postfix(PackageInfo package, ref bool __result)
         {
             CoopSession session = CoopSession.Instance;
-            if (session != null && session.IsClient)
+            if (session != null && session.IsClient && session.IsConnected)
             {
                 __result = session.IsPackageUnlockedByHost(package);
             }
@@ -85,6 +85,14 @@ namespace BcpLanCoop.Patches
         [HarmonyPatch(typeof(TargetProfile), "SetNumberOfLevelStarts")]
         [HarmonyPrefix]
         private static bool TargetProfile_SetNumberOfLevelStarts_Prefix()
+        {
+            CoopSession session = CoopSession.Instance;
+            return session == null || !session.ShouldProtectLocalSave;
+        }
+
+        [HarmonyPatch(typeof(TargetProfile), "DeleteSavegame")]
+        [HarmonyPrefix]
+        private static bool TargetProfile_DeleteSavegame_Prefix()
         {
             CoopSession session = CoopSession.Instance;
             return session == null || !session.ShouldProtectLocalSave;
@@ -190,6 +198,72 @@ namespace BcpLanCoop.Patches
         [HarmonyPatch(typeof(LevelEditorObjectRegistry), "Remove")]
         [HarmonyPostfix]
         private static void LevelEditorObjectRegistry_Remove_Postfix()
+        {
+            CoopSession session = CoopSession.Instance;
+            if (session != null)
+            {
+                session.MarkEditorObjectsDirty();
+            }
+        }
+
+        [HarmonyPatch(typeof(LevelEditorObjectPivotMover), "EndMovement")]
+        [HarmonyPostfix]
+        private static void LevelEditorObjectPivotMover_EndMovement_Postfix()
+        {
+            CoopSession session = CoopSession.Instance;
+            if (session != null)
+            {
+                session.MarkEditorObjectsDirty();
+            }
+        }
+
+        [HarmonyPatch(typeof(LevelEditorObjectFlipper), "Flip")]
+        [HarmonyPostfix]
+        private static void LevelEditorObjectFlipper_Flip_Postfix()
+        {
+            CoopSession session = CoopSession.Instance;
+            if (session != null)
+            {
+                session.MarkEditorObjectsDirty();
+            }
+        }
+
+        [HarmonyPatch(typeof(LevelEditorObjectAdder), "EndAdding")]
+        [HarmonyPostfix]
+        private static void LevelEditorObjectAdder_EndAdding_Postfix()
+        {
+            CoopSession session = CoopSession.Instance;
+            if (session != null)
+            {
+                session.MarkEditorObjectsDirty();
+            }
+        }
+
+        [HarmonyPatch(typeof(SetLevelEditorObjectTransformUndoStep), "Perform")]
+        [HarmonyPostfix]
+        private static void SetLevelEditorObjectTransformUndoStep_Perform_Postfix()
+        {
+            CoopSession session = CoopSession.Instance;
+            if (session != null)
+            {
+                session.MarkEditorObjectsDirty();
+            }
+        }
+
+        [HarmonyPatch(typeof(SnapLevelEditorObjectUndoStep), "Perform")]
+        [HarmonyPostfix]
+        private static void SnapLevelEditorObjectUndoStep_Perform_Postfix()
+        {
+            CoopSession session = CoopSession.Instance;
+            if (session != null)
+            {
+                session.MarkEditorObjectsDirty();
+            }
+        }
+
+        [HarmonyPatch(typeof(UnsnapLevelEditorObjectUndoStep), "Perform")]
+        [HarmonyPostfix]
+        private static void UnsnapLevelEditorObjectUndoStep_Perform_Postfix()
         {
             CoopSession session = CoopSession.Instance;
             if (session != null)

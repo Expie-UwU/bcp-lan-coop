@@ -730,8 +730,9 @@ namespace BcpLanCoop
 
             if (IsHost && !string.IsNullOrEmpty(currentLevel))
             {
+                bool needReset = lvlState == (int)LevelState.Simulate || lvlState == (int)LevelState.Drive;
                 SendCurrentBridgeAndEditorObjects(true);
-                Transport.Send(PacketCodec.BuildStateCommand(lvlState, difficulty, false));
+                Transport.Send(PacketCodec.BuildStateCommand(lvlState, difficulty, needReset));
                 Transport.Send(PacketCodec.BuildSimSpeed(CurrentSimulationSpeed));
             }
             else if (IsHost)
@@ -882,7 +883,8 @@ namespace BcpLanCoop
                                 int curDiff = SingletonInitializationBehaviour<LevelController>.DoesSingletonInstanceExist()
                                     ? (int)SingletonInitializationBehaviour<LevelController>.instance.currentDifficulty
                                     : 0;
-                                Transport.Send(PacketCodec.BuildStateCommand(curState, curDiff, false));
+                                bool needReset = curState == (int)LevelState.Simulate || curState == (int)LevelState.Drive;
+                                Transport.Send(PacketCodec.BuildStateCommand(curState, curDiff, needReset));
                                 Transport.Send(PacketCodec.BuildSimSpeed(CurrentSimulationSpeed));
                             }
                             break;
@@ -943,7 +945,9 @@ namespace BcpLanCoop
                                 int diff = SingletonInitializationBehaviour<LevelController>.DoesSingletonInstanceExist()
                                     ? (int)SingletonInitializationBehaviour<LevelController>.instance.currentDifficulty
                                     : 0;
-                                Transport.Send(PacketCodec.BuildStateCommand((int)lsm.state, diff, false));
+                                int curSt = (int)lsm.state;
+                                bool needReset = curSt == (int)LevelState.Simulate || curSt == (int)LevelState.Drive;
+                                Transport.Send(PacketCodec.BuildStateCommand(curSt, diff, needReset));
                             }
                             Transport.Send(PacketCodec.BuildSimSpeed(CurrentSimulationSpeed));
                             break;
@@ -967,7 +971,7 @@ namespace BcpLanCoop
                                 _pendingInitialLevelState = -1;
                                 if (initialState == LevelState.Simulate || initialState == LevelState.Drive)
                                 {
-                                    ApplyRemoteStateCommand(initialState, initialDiff, false);
+                                    ApplyRemoteStateCommand(initialState, initialDiff, true);
                                 }
                             }
                             break;
@@ -1001,6 +1005,12 @@ namespace BcpLanCoop
                             bool vis;
                             string pName;
                             PacketCodec.ReadCursorPos(br, out wx, out wy, out vis, out pName);
+                            if (float.IsNaN(wx) || float.IsInfinity(wx) || float.IsNaN(wy) || float.IsInfinity(wy))
+                            {
+                                vis = false;
+                                wx = 0f;
+                                wy = 0f;
+                            }
                             Vector2 nextWorld = new Vector2(wx, wy);
                             if (!_remoteCursorVisible && vis)
                             {
@@ -1084,17 +1094,25 @@ namespace BcpLanCoop
             try
             {
                 BridgeController bc = SingletonInitializationBehaviour<BridgeController>.instance;
-                List<BridgeLink> liveLinks = bc._GetLinkList(false);
-                SerializedBridge sb = new SerializedBridge();
-                sb.version = (SerializedBridge.BridgeVersion)1;
-                if (liveLinks != null)
+                SerializedBridge sb = bc.isSimulationRunning ? bc.GetStoredBridgeForSerialization() : null;
+                if (sb == null)
                 {
-                    for (int i = 0; i < liveLinks.Count; i++)
+                    List<BridgeLink> liveLinks = bc._GetLinkList(false);
+                    sb = new SerializedBridge();
+                    sb.version = (SerializedBridge.BridgeVersion)1;
+                    if (liveLinks != null)
                     {
-                        BridgeLink l = liveLinks[i];
-                        if (l != null)
+                        for (int i = 0; i < liveLinks.Count; i++)
                         {
-                            sb.links.Add(l.GetSerializedBridgeLink());
+                            BridgeLink l = liveLinks[i];
+                            if (l != null)
+                            {
+                                SerializedBridgeLink sbl = l.GetSerializedBridgeLink();
+                                if (sbl != null)
+                                {
+                                    sb.links.Add(sbl);
+                                }
+                            }
                         }
                     }
                 }
@@ -1197,10 +1215,11 @@ namespace BcpLanCoop
                     LevelState st = SingletonInitializationBehaviour<LevelStateManager>.instance.state;
                     if (st != LevelState.Build && st != LevelState.BuildWithPortals)
                     {
+                        bool needReset = st != LevelState.Pause || bc.isSimulationRunning;
                         IsApplyingRemoteState = true;
                         try
                         {
-                            SingletonInitializationBehaviour<LevelStateManager>.instance.BuildMode(false);
+                            SingletonInitializationBehaviour<LevelStateManager>.instance.BuildMode(needReset);
                         }
                         finally
                         {
@@ -1354,8 +1373,8 @@ namespace BcpLanCoop
             for (int i = 0; i < links.Count; i++)
             {
                 BridgeLink l = links[i];
-                if (l == null) continue;
-                if (LinksMatch(ToRecord(l), target, matchTrackMode))
+                LinkRecord rec;
+                if (TryToRecord(l, out rec) && LinksMatch(rec, target, matchTrackMode))
                 {
                     return l;
                 }
@@ -1372,27 +1391,31 @@ namespace BcpLanCoop
 
             for (int i = 0; i < links.Count; i++)
             {
-                BridgeLink l = links[i];
-                if (l != null)
+                LinkRecord rec;
+                if (TryToRecord(links[i], out rec))
                 {
-                    list.Add(ToRecord(l));
+                    list.Add(rec);
                 }
             }
             return list;
         }
 
-        private static LinkRecord ToRecord(BridgeLink link)
+        private static bool TryToRecord(BridgeLink link, out LinkRecord record)
         {
+            record = new LinkRecord();
+            if (link == null || link.GetJoint(0) == null || link.GetJoint(1) == null)
+            {
+                return false;
+            }
             Vector2 p0 = link.GetJointPosition(0);
             Vector2 p1 = link.GetJointPosition(1);
-            LinkRecord r = new LinkRecord();
-            r.Type = link.LinkType;
-            r.FromX = p0.x;
-            r.FromY = p0.y;
-            r.ToX = p1.x;
-            r.ToY = p1.y;
-            r.TrackMode = link.IsTrack ? BuildTrackMode.Track : BuildTrackMode.NoTrack;
-            return r;
+            record.Type = link.LinkType;
+            record.FromX = p0.x;
+            record.FromY = p0.y;
+            record.ToX = p1.x;
+            record.ToY = p1.y;
+            record.TrackMode = link.IsTrack ? BuildTrackMode.Track : BuildTrackMode.NoTrack;
+            return true;
         }
 
         private static bool LinksMatch(LinkRecord a, LinkRecord b, bool matchTrackMode)
@@ -1435,10 +1458,11 @@ namespace BcpLanCoop
                     LevelState st = SingletonInitializationBehaviour<LevelStateManager>.instance.state;
                     if (st != LevelState.Build && st != LevelState.BuildWithPortals)
                     {
+                        bool needReset = st != LevelState.Pause || bc.isSimulationRunning;
                         IsApplyingRemoteState = true;
                         try
                         {
-                            SingletonInitializationBehaviour<LevelStateManager>.instance.BuildMode(false);
+                            SingletonInitializationBehaviour<LevelStateManager>.instance.BuildMode(needReset);
                         }
                         finally
                         {
@@ -1595,16 +1619,33 @@ namespace BcpLanCoop
                     LastSyncedDriveDifficulty = difficulty;
                 }
 
+                bool effectiveReset = reset;
+                if (!effectiveReset && lsm.state != LevelState.Pause)
+                {
+                    if (targetIsBuild && !currentIsBuild)
+                    {
+                        effectiveReset = true;
+                    }
+                    else if (targetState == LevelState.Drive && (!sameState || currentDiff != difficulty))
+                    {
+                        effectiveReset = true;
+                    }
+                    else if (targetState == LevelState.Simulate && !sameState)
+                    {
+                        effectiveReset = true;
+                    }
+                }
+
                 IsApplyingRemoteState = true;
                 try
                 {
                     if (targetState == LevelState.Build || targetState == LevelState.BuildWithPortals)
                     {
-                        lsm.BuildMode(reset);
+                        lsm.BuildMode(effectiveReset);
                     }
                     else if (targetState == LevelState.Simulate)
                     {
-                        lsm.SimulationMode(reset);
+                        lsm.SimulationMode(effectiveReset);
                     }
                     else if (targetState == LevelState.Drive)
                     {
@@ -1612,7 +1653,7 @@ namespace BcpLanCoop
                         {
                             SingletonInitializationBehaviour<LevelController>.instance.currentDifficulty = (SerializedLevel.Mode)difficulty;
                         }
-                        lsm.DriveMode(reset);
+                        lsm.DriveMode(effectiveReset);
                     }
                 }
                 finally
@@ -1900,13 +1941,13 @@ namespace BcpLanCoop
                     for (int i = 0; i < previewLinks.Count && current.Count < PacketCodec.MaxGhostLinks; i++)
                     {
                         BridgeLink l = previewLinks[i];
-                        if (l == null) continue;
+                        if (l == null || l.GetJoint(0) == null || l.GetJoint(1) == null) continue;
                         Vector2 p0 = l.GetJointPosition(0);
                         Vector2 p1 = l.GetJointPosition(1);
                         GhostLinkRecord gr = new GhostLinkRecord();
                         gr.Type = l.LinkType;
                         gr.IsTrack = l.IsTrack;
-                        gr.IsValid = l.valid;
+                        gr.IsValid = l.isValid;
                         gr.FromX = p0.x;
                         gr.FromY = p0.y;
                         gr.ToX = p1.x;
@@ -2585,8 +2626,12 @@ namespace BcpLanCoop
 
             _remoteCursorFrames = loaded.ToArray();
             _remoteCursorSize = Mathf.Clamp(size, 16, 64);
-            _remoteHotspotX = hotspotX;
-            _remoteHotspotY = hotspotY;
+            _remoteHotspotX = (float.IsNaN(hotspotX) || float.IsInfinity(hotspotX))
+                ? 0f
+                : Mathf.Clamp(hotspotX, 0f, _remoteCursorSize);
+            _remoteHotspotY = (float.IsNaN(hotspotY) || float.IsInfinity(hotspotY))
+                ? 0f
+                : Mathf.Clamp(hotspotY, 0f, _remoteCursorSize);
 
             if (sequence != null && sequence.Count > 0)
             {
@@ -2611,7 +2656,9 @@ namespace BcpLanCoop
                 for (int i = 0; i < durArr.Length; i++)
                 {
                     float d = i < stepDurations.Count ? stepDurations[i] : stepDurations[stepDurations.Count - 1];
-                    durArr[i] = Math.Max(CursorDecoder.MinStepDuration, d);
+                    durArr[i] = (float.IsNaN(d) || float.IsInfinity(d))
+                        ? 0.1f
+                        : Mathf.Clamp(d, CursorDecoder.MinStepDuration, 60f);
                 }
                 _remoteCursorDurations = durArr;
             }
@@ -2983,7 +3030,7 @@ namespace BcpLanCoop
             for (int i = 0; i < links.Count; i++)
             {
                 BridgeLink l = links[i];
-                if (l == null) continue;
+                if (l == null || l.GetJoint(0) == null || l.GetJoint(1) == null) continue;
                 Vector2 c = l.GetJointPosition(0);
                 Vector2 d = l.GetJointPosition(1);
                 if (SegmentsCrossOrOverlap(a, b, c, d))

@@ -291,17 +291,28 @@ namespace BcpLanCoop.Net
                         break;
                     }
 
-                    incoming.NoDelay = true;
-                    TryEnableKeepAlive(incoming);
+                    try
+                    {
+                        incoming.NoDelay = true;
+                        TryEnableKeepAlive(incoming);
 
-                    TcpClient existing = _peerClient;
-                    if (existing != null && existing.Connected)
+                        TcpClient existing = _peerClient;
+                        if (existing != null && existing.Connected)
+                        {
+                            try { incoming.Close(); } catch { }
+                            continue;
+                        }
+
+                        AttachPeer(incoming, epoch);
+                    }
+                    catch (Exception ex)
                     {
                         try { incoming.Close(); } catch { }
-                        continue;
+                        if (_running && Plugin.Log != null)
+                        {
+                            Plugin.Log.LogWarning("AcceptLoop client setup failed: " + ex.Message);
+                        }
                     }
-
-                    AttachPeer(incoming, epoch);
                 }
                 catch (SocketException)
                 {
@@ -354,7 +365,7 @@ namespace BcpLanCoop.Net
 
             EnqueueMain(delegate()
             {
-                if (Thread.VolatileRead(ref _sessionEpoch) != epoch) return;
+                if (!IsCurrentPeer(client, epoch)) return;
                 RemoteEndpointText = remote;
                 StatusText = "Connected (" + (string.IsNullOrEmpty(remote) ? "peer" : remote) + ")";
                 Action cb = OnPeerConnected;
@@ -458,7 +469,7 @@ namespace BcpLanCoop.Net
                     byte[] captured = buf;
                     EnqueueMain(delegate()
                     {
-                        if (Thread.VolatileRead(ref _sessionEpoch) != epoch) return;
+                        if (!IsCurrentPeer(client, epoch)) return;
                         if (captured.Length < 1) return;
                         PacketType type = (PacketType)captured[0];
                         using (MemoryStream ms = new MemoryStream(captured, 1, captured.Length - 1, false))
