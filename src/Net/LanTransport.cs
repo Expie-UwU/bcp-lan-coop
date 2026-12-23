@@ -20,10 +20,20 @@ namespace BcpLanCoop.Net
         public const int MaxPacketBytes = 8 * 1024 * 1024;
         private const int SoftEphemeralQueueLimit = 64;
         private const int HardSendQueueLimit = 2048;
+        private const int WriteTimeoutMs = 5000;
+        private const long HeartbeatIntervalTicks = 2L * TimeSpan.TicksPerSecond;
+        private const long HeartbeatTimeoutTicks = 8L * TimeSpan.TicksPerSecond;
+        private const long ZombieIdleTicks = 4L * TimeSpan.TicksPerSecond;
 
         private readonly object _queueLock = new object();
-        private readonly List<Action> _mainThreadQueue = new List<Action>();
-        private int _mainThreadHead;
+        private List<Action> _mainThreadQueue = new List<Action>();
+        private List<Action> _mainThreadSwap = new List<Action>();
+
+        private readonly object _recvLock = new object();
+        private List<byte[]> _recvQueue = new List<byte[]>();
+        private List<byte[]> _recvSwap = new List<byte[]>();
+        private byte[] _latestCursorPacket;
+        private byte[] _latestPreviewPacket;
 
         private readonly List<byte[]> _sendQueue = new List<byte[]>();
         private int _sendHead;
@@ -38,10 +48,25 @@ namespace BcpLanCoop.Net
 
         private volatile bool _running;
         private int _sessionEpoch;
+        private long _lastRecvTicks;
+        private long _lastPingSentTicks;
+        private volatile int _rttMs;
+        private volatile int _pendingSendCount;
 
         public CoopRole Role { get; private set; }
         public string StatusText { get; private set; }
         public string RemoteEndpointText { get; private set; }
+        public bool LastDisconnectWasUnexpected { get; private set; }
+
+        public int RttMs
+        {
+            get { return _rttMs; }
+        }
+
+        public int PendingSendCount
+        {
+            get { return _pendingSendCount; }
+        }
 
         public bool IsPeerConnected
         {
@@ -139,7 +164,7 @@ namespace BcpLanCoop.Net
                         EnqueueMain(delegate()
                         {
                             if (Thread.VolatileRead(ref _sessionEpoch) != epoch) return;
-                            HandleDisconnect("Connection timeout");
+                            HandleDisconnect("Connection timeout", true);
                         });
                         return;
                     }
@@ -158,7 +183,7 @@ namespace BcpLanCoop.Net
                     EnqueueMain(delegate()
                     {
                         if (Thread.VolatileRead(ref _sessionEpoch) != epoch) return;
-                        HandleDisconnect("Connect failed: " + ex.Message);
+                        HandleDisconnect("Connect failed: " + ex.Message, true);
                     });
                 }
             });
@@ -172,6 +197,8 @@ namespace BcpLanCoop.Net
             _running = false;
             Role = CoopRole.None;
             RemoteEndpointText = string.Empty;
+            LastDisconnectWasUnexpected = false;
+            _rttMs = 0;
 
             if (_listener != null)
             {
@@ -185,22 +212,32 @@ namespace BcpLanCoop.Net
             {
                 _sendQueue.Clear();
                 _sendHead = 0;
+                _pendingSendCount = 0;
                 Monitor.PulseAll(_sendLock);
             }
 
             lock (_queueLock)
             {
                 _mainThreadQueue.Clear();
-                _mainThreadHead = 0;
             }
+
+            ClearRecvQueues();
 
             StatusText = "Offline";
         }
 
         public void Send(byte[] packetPayload)
         {
-            if (packetPayload == null || packetPayload.Length == 0 || packetPayload.Length > MaxPacketBytes)
+            if (packetPayload == null || packetPayload.Length == 0)
             {
+                return;
+            }
+            if (packetPayload.Length > MaxPacketBytes)
+            {
+                if (Plugin.Log != null)
+                {
+                    Plugin.Log.LogWarning("LanTransport.Send dropped oversized packet (" + packetPayload.Length + " bytes, max " + MaxPacketBytes + ").");
+                }
                 return;
             }
 
@@ -216,7 +253,7 @@ namespace BcpLanCoop.Net
             bool overflow = false;
             lock (_sendLock)
             {
-                if (_peerStream == null) return;
+                if (_peerStream == null || !ReferenceEquals(_peerClient, client)) return;
                 int pending = _sendQueue.Count - _sendHead;
                 if (isEphemeral && pending >= SoftEphemeralQueueLimit)
                 {
@@ -229,48 +266,142 @@ namespace BcpLanCoop.Net
                 else
                 {
                     _sendQueue.Add(packetPayload);
+                    _pendingSendCount = _sendQueue.Count - _sendHead;
                     Monitor.PulseAll(_sendLock);
                 }
             }
 
             if (overflow)
             {
-                HandleDisconnectForClient(client, "Send buffer overflow (peer stalled)");
+                EnqueueMain(delegate()
+                {
+                    HandleDisconnectForClient(client, "Send buffer overflow (peer stalled)", true);
+                });
             }
         }
 
         public void PumpMainThread()
         {
-            List<Action> batch = null;
+            List<Action> actionBatch = null;
             lock (_queueLock)
             {
-                int remaining = _mainThreadQueue.Count - _mainThreadHead;
-                if (remaining > 0)
+                if (_mainThreadQueue.Count > 0)
                 {
-                    batch = new List<Action>(remaining);
-                    for (int i = _mainThreadHead; i < _mainThreadQueue.Count; i++)
-                    {
-                        batch.Add(_mainThreadQueue[i]);
-                    }
-                    _mainThreadQueue.Clear();
-                    _mainThreadHead = 0;
+                    actionBatch = _mainThreadQueue;
+                    _mainThreadQueue = _mainThreadSwap;
+                    _mainThreadSwap = actionBatch;
                 }
             }
 
-            if (batch == null) return;
-
-            for (int i = 0; i < batch.Count; i++)
+            if (actionBatch != null)
             {
                 try
                 {
-                    if (batch[i] != null) batch[i]();
-                }
-                catch (Exception ex)
-                {
-                    if (Plugin.Log != null)
+                    for (int i = 0; i < actionBatch.Count; i++)
                     {
-                        Plugin.Log.LogError("LanTransport main-thread callback exception: " + ex);
+                        try
+                        {
+                            if (actionBatch[i] != null) actionBatch[i]();
+                        }
+                        catch (Exception ex)
+                        {
+                            if (Plugin.Log != null)
+                            {
+                                Plugin.Log.LogError("LanTransport main-thread callback exception: " + ex);
+                            }
+                        }
                     }
+                }
+                finally
+                {
+                    actionBatch.Clear();
+                }
+            }
+
+            List<byte[]> pktBatch = null;
+            byte[] latestCursor = null;
+            byte[] latestPreview = null;
+            lock (_recvLock)
+            {
+                if (_recvQueue.Count > 0)
+                {
+                    pktBatch = _recvQueue;
+                    _recvQueue = _recvSwap;
+                    _recvSwap = pktBatch;
+                }
+                if (_latestCursorPacket != null)
+                {
+                    latestCursor = _latestCursorPacket;
+                    _latestCursorPacket = null;
+                }
+                if (_latestPreviewPacket != null)
+                {
+                    latestPreview = _latestPreviewPacket;
+                    _latestPreviewPacket = null;
+                }
+            }
+
+            if (pktBatch != null)
+            {
+                try
+                {
+                    for (int i = 0; i < pktBatch.Count; i++)
+                    {
+                        if (_peerClient == null) break;
+                        DispatchRawPacket(pktBatch[i]);
+                    }
+                }
+                finally
+                {
+                    pktBatch.Clear();
+                }
+            }
+
+            if (latestCursor != null && _peerClient != null)
+            {
+                DispatchRawPacket(latestCursor);
+            }
+
+            if (latestPreview != null && _peerClient != null)
+            {
+                DispatchRawPacket(latestPreview);
+            }
+
+            TcpClient activePeer = _peerClient;
+            if (activePeer != null && _running)
+            {
+                long nowTicks = DateTime.UtcNow.Ticks;
+                long lastRecv = Interlocked.Read(ref _lastRecvTicks);
+                if (lastRecv > 0 && (nowTicks - lastRecv) > HeartbeatTimeoutTicks)
+                {
+                    HandleDisconnectForClient(activePeer, "Connection timed out (peer unresponsive)", true);
+                }
+                else if (nowTicks - _lastPingSentTicks >= HeartbeatIntervalTicks)
+                {
+                    _lastPingSentTicks = nowTicks;
+                    Send(PacketCodec.BuildHeartbeatPing(nowTicks));
+                }
+            }
+        }
+
+        private void DispatchRawPacket(byte[] raw)
+        {
+            if (raw == null || raw.Length < 1) return;
+            try
+            {
+                PacketType type = (PacketType)raw[0];
+                using (MemoryStream ms = new MemoryStream(raw, 1, raw.Length - 1, false))
+                using (BinaryReader br = new BinaryReader(ms))
+                {
+                    Action<PacketType, BinaryReader> cb = OnPacketReceived;
+                    if (cb != null) cb(type, br);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (Plugin.Log != null)
+                {
+                    Plugin.Log.LogError("LanTransport packet dispatch exception: " + ex);
                 }
             }
         }
@@ -297,10 +428,18 @@ namespace BcpLanCoop.Net
                         TryEnableKeepAlive(incoming);
 
                         TcpClient existing = _peerClient;
-                        if (existing != null && existing.Connected)
+                        if (existing != null)
                         {
-                            try { incoming.Close(); } catch { }
-                            continue;
+                            if (IsPeerAliveForAccept(existing))
+                            {
+                                try { incoming.Close(); } catch { }
+                                continue;
+                            }
+                            if (Plugin.Log != null)
+                            {
+                                Plugin.Log.LogInfo("LanTransport evicting stale/zombie peer for incoming reconnect.");
+                            }
+                            ClosePeer();
                         }
 
                         AttachPeer(incoming, epoch);
@@ -333,6 +472,36 @@ namespace BcpLanCoop.Net
             }
         }
 
+        private bool IsPeerAliveForAccept(TcpClient existing)
+        {
+            if (existing == null || !existing.Connected)
+            {
+                return false;
+            }
+
+            long lastRecv = Interlocked.Read(ref _lastRecvTicks);
+            if (lastRecv > 0 && (DateTime.UtcNow.Ticks - lastRecv) > ZombieIdleTicks)
+            {
+                return false;
+            }
+
+            try
+            {
+                System.Net.Sockets.Socket sock = existing.Client;
+                if (sock == null) return false;
+                if (sock.Poll(0, SelectMode.SelectRead) && existing.Available == 0)
+                {
+                    return false;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+
+            return true;
+        }
+
         private void AttachPeer(TcpClient client, int epoch)
         {
             if (!_running || Thread.VolatileRead(ref _sessionEpoch) != epoch)
@@ -344,6 +513,12 @@ namespace BcpLanCoop.Net
             ClosePeer();
 
             NetworkStream stream = client.GetStream();
+            try
+            {
+                stream.WriteTimeout = WriteTimeoutMs;
+            }
+            catch { }
+
             string remote = string.Empty;
             try
             {
@@ -354,18 +529,33 @@ namespace BcpLanCoop.Net
             }
             catch { }
 
+            long nowTicks = DateTime.UtcNow.Ticks;
             lock (_sendLock)
             {
+                if (!_running || Thread.VolatileRead(ref _sessionEpoch) != epoch)
+                {
+                    try { stream.Close(); } catch { }
+                    try { client.Close(); } catch { }
+                    return;
+                }
+
                 _peerClient = client;
                 _peerStream = stream;
                 _sendQueue.Clear();
                 _sendHead = 0;
+                _pendingSendCount = 0;
+                _rttMs = 0;
+                Interlocked.Exchange(ref _lastRecvTicks, nowTicks);
+                _lastPingSentTicks = nowTicks;
                 Monitor.PulseAll(_sendLock);
             }
+
+            ClearRecvQueues();
 
             EnqueueMain(delegate()
             {
                 if (!IsCurrentPeer(client, epoch)) return;
+                LastDisconnectWasUnexpected = false;
                 RemoteEndpointText = remote;
                 StatusText = "Connected (" + (string.IsNullOrEmpty(remote) ? "peer" : remote) + ")";
                 Action cb = OnPeerConnected;
@@ -383,7 +573,7 @@ namespace BcpLanCoop.Net
 
         private void SendLoop(TcpClient client, NetworkStream stream, int epoch)
         {
-            byte[] lenPrefix = new byte[4];
+            byte[] sendBuf = new byte[4096];
             try
             {
                 while (_running && Thread.VolatileRead(ref _sessionEpoch) == epoch && IsCurrentPeer(client, epoch))
@@ -410,18 +600,31 @@ namespace BcpLanCoop.Net
                                 _sendQueue.RemoveRange(0, _sendHead);
                                 _sendHead = 0;
                             }
+                            _pendingSendCount = _sendQueue.Count - _sendHead;
                         }
                     }
 
                     if (payload == null) continue;
 
                     int len = payload.Length;
-                    lenPrefix[0] = (byte)(len & 0xFF);
-                    lenPrefix[1] = (byte)((len >> 8) & 0xFF);
-                    lenPrefix[2] = (byte)((len >> 16) & 0xFF);
-                    lenPrefix[3] = (byte)((len >> 24) & 0xFF);
-                    stream.Write(lenPrefix, 0, 4);
-                    stream.Write(payload, 0, len);
+                    int totalLen = 4 + len;
+                    if (sendBuf.Length < totalLen)
+                    {
+                        int newCap = sendBuf.Length;
+                        while (newCap < totalLen && newCap < MaxPacketBytes + 4)
+                        {
+                            newCap = newCap <= (MaxPacketBytes + 4) / 2 ? newCap * 2 : totalLen;
+                        }
+                        if (newCap < totalLen) newCap = totalLen;
+                        sendBuf = new byte[newCap];
+                    }
+
+                    sendBuf[0] = (byte)(len & 0xFF);
+                    sendBuf[1] = (byte)((len >> 8) & 0xFF);
+                    sendBuf[2] = (byte)((len >> 16) & 0xFF);
+                    sendBuf[3] = (byte)((len >> 24) & 0xFF);
+                    Buffer.BlockCopy(payload, 0, sendBuf, 4, len);
+                    stream.Write(sendBuf, 0, totalLen);
                 }
             }
             catch (Exception ex)
@@ -431,7 +634,7 @@ namespace BcpLanCoop.Net
                     EnqueueMain(delegate()
                     {
                         if (Thread.VolatileRead(ref _sessionEpoch) != epoch) return;
-                        HandleDisconnectForClient(client, "Send failed: " + ex.Message);
+                        HandleDisconnectForClient(client, "Send failed: " + ex.Message, true);
                     });
                 }
             }
@@ -455,7 +658,7 @@ namespace BcpLanCoop.Net
                         EnqueueMain(delegate()
                         {
                             if (Thread.VolatileRead(ref _sessionEpoch) != epoch) return;
-                            HandleDisconnectForClient(client, "Invalid packet length: " + len);
+                            HandleDisconnectForClient(client, "Invalid packet length: " + len, true);
                         });
                         return;
                     }
@@ -466,19 +669,42 @@ namespace BcpLanCoop.Net
                         break;
                     }
 
-                    byte[] captured = buf;
-                    EnqueueMain(delegate()
+                    long recvNow = DateTime.UtcNow.Ticks;
+                    Interlocked.Exchange(ref _lastRecvTicks, recvNow);
+
+                    PacketType pktType = (PacketType)buf[0];
+                    if (pktType == PacketType.HeartbeatPing && buf.Length >= 9)
                     {
-                        if (!IsCurrentPeer(client, epoch)) return;
-                        if (captured.Length < 1) return;
-                        PacketType type = (PacketType)captured[0];
-                        using (MemoryStream ms = new MemoryStream(captured, 1, captured.Length - 1, false))
-                        using (BinaryReader br = new BinaryReader(ms))
+                        long pingTicks = ReadInt64LE(buf, 1);
+                        Send(PacketCodec.BuildHeartbeatPong(pingTicks));
+                        continue;
+                    }
+                    if (pktType == PacketType.HeartbeatPong && buf.Length >= 9)
+                    {
+                        long sentTicks = ReadInt64LE(buf, 1);
+                        long elapsedMs = (recvNow - sentTicks) / TimeSpan.TicksPerMillisecond;
+                        if (elapsedMs < 0) elapsedMs = 0;
+                        if (elapsedMs > 99999) elapsedMs = 99999;
+                        _rttMs = (int)elapsedMs;
+                        continue;
+                    }
+
+                    lock (_recvLock)
+                    {
+                        if (!IsCurrentPeer(client, epoch)) break;
+                        if (pktType == PacketType.CursorPos)
                         {
-                            Action<PacketType, BinaryReader> cb = OnPacketReceived;
-                            if (cb != null) cb(type, br);
+                            _latestCursorPacket = buf;
                         }
-                    });
+                        else if (pktType == PacketType.BuildPreview)
+                        {
+                            _latestPreviewPacket = buf;
+                        }
+                        else
+                        {
+                            _recvQueue.Add(buf);
+                        }
+                    }
                 }
             }
             catch (Exception ex)
@@ -488,7 +714,7 @@ namespace BcpLanCoop.Net
                     EnqueueMain(delegate()
                     {
                         if (Thread.VolatileRead(ref _sessionEpoch) != epoch) return;
-                        HandleDisconnectForClient(client, "Connection lost: " + ex.Message);
+                        HandleDisconnectForClient(client, "Connection lost: " + ex.Message, true);
                     });
                     return;
                 }
@@ -499,9 +725,23 @@ namespace BcpLanCoop.Net
                 EnqueueMain(delegate()
                 {
                     if (Thread.VolatileRead(ref _sessionEpoch) != epoch) return;
-                    HandleDisconnectForClient(client, "Friend disconnected");
+                    HandleDisconnectForClient(client, "Friend disconnected", true);
                 });
             }
+        }
+
+        private static long ReadInt64LE(byte[] buf, int offset)
+        {
+            ulong u =
+                ((ulong)buf[offset])
+                | ((ulong)buf[offset + 1] << 8)
+                | ((ulong)buf[offset + 2] << 16)
+                | ((ulong)buf[offset + 3] << 24)
+                | ((ulong)buf[offset + 4] << 32)
+                | ((ulong)buf[offset + 5] << 40)
+                | ((ulong)buf[offset + 6] << 48)
+                | ((ulong)buf[offset + 7] << 56);
+            return (long)u;
         }
 
         private bool IsCurrentPeer(TcpClient client, int epoch)
@@ -509,18 +749,21 @@ namespace BcpLanCoop.Net
             return Thread.VolatileRead(ref _sessionEpoch) == epoch && ReferenceEquals(_peerClient, client);
         }
 
-        private void HandleDisconnectForClient(TcpClient client, string reason)
+        private void HandleDisconnectForClient(TcpClient client, string reason, bool unexpected)
         {
             if (client != null && !ReferenceEquals(_peerClient, client))
             {
                 return;
             }
-            HandleDisconnect(reason);
+            HandleDisconnect(reason, unexpected);
         }
 
-        private void HandleDisconnect(string reason)
+        private void HandleDisconnect(string reason, bool unexpected)
         {
+            LastDisconnectWasUnexpected = unexpected;
+            _rttMs = 0;
             ClosePeer();
+            ClearRecvQueues();
 
             if (Role == CoopRole.Host && _running)
             {
@@ -560,7 +803,19 @@ namespace BcpLanCoop.Net
                 }
                 _sendQueue.Clear();
                 _sendHead = 0;
+                _pendingSendCount = 0;
+                Interlocked.Exchange(ref _lastRecvTicks, 0);
                 Monitor.PulseAll(_sendLock);
+            }
+        }
+
+        private void ClearRecvQueues()
+        {
+            lock (_recvLock)
+            {
+                _recvQueue.Clear();
+                _latestCursorPacket = null;
+                _latestPreviewPacket = null;
             }
         }
 
@@ -571,6 +826,24 @@ namespace BcpLanCoop.Net
                 client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
             }
             catch { }
+
+            try
+            {
+                byte[] inOptionValues = new byte[12];
+                WriteUInt32LE(inOptionValues, 0, 1u);
+                WriteUInt32LE(inOptionValues, 4, 5000u);
+                WriteUInt32LE(inOptionValues, 8, 1000u);
+                client.Client.IOControl(IOControlCode.KeepAliveValues, inOptionValues, null);
+            }
+            catch { }
+        }
+
+        private static void WriteUInt32LE(byte[] buf, int offset, uint val)
+        {
+            buf[offset] = (byte)(val & 0xFF);
+            buf[offset + 1] = (byte)((val >> 8) & 0xFF);
+            buf[offset + 2] = (byte)((val >> 16) & 0xFF);
+            buf[offset + 3] = (byte)((val >> 24) & 0xFF);
         }
 
         private static void CloseWaitHandleSafe(IAsyncResult iar)

@@ -13,7 +13,7 @@ namespace BcpLanCoop
     {
         public const string PluginGuid = "com.antigravity.bcplancoop";
         public const string PluginName = "BCP LAN Co-op";
-        public const string PluginVersion = "1.7.3";
+        public const string PluginVersion = "1.8.0";
 
         public static ManualLogSource Log;
 
@@ -28,6 +28,10 @@ namespace BcpLanCoop
         public static ConfigEntry<bool> CfgMaterialHotkeys;
         public static ConfigEntry<bool> CfgNoPauseOnAltTab;
         public static ConfigEntry<bool> CfgCtrlSmartAutoStrut;
+        public static ConfigEntry<bool> CfgShowCoopHud;
+        public static ConfigEntry<KeyCode> CfgPingKey;
+        public static ConfigEntry<bool> CfgAutoReconnect;
+        public static ConfigEntry<bool> CfgLanDiscovery;
 
         private Harmony _harmony;
         private CoopSession _session;
@@ -47,6 +51,10 @@ namespace BcpLanCoop
             CfgMaterialHotkeys = Config.Bind("Controls", "NumberKeysSwitchMaterial", true, "Use 1/2/3 keys to switch Construction/Road/Cable instead of Build/Test modes");
             CfgNoPauseOnAltTab = Config.Bind("General", "DisablePauseOnAltTab", true, "Keep game running in background and disable auto-pause on Alt+Tab");
             CfgCtrlSmartAutoStrut = Config.Bind("Controls", "CtrlSmartAutoStrut", true, "When holding Ctrl while building, auto-build nearest non-crossing dashed struts");
+            CfgShowCoopHud = Config.Bind("UI", "ShowCoopHud", true, "Show compact co-op status pill and event toasts when the F8 menu is closed");
+            CfgPingKey = Config.Bind("Controls", "PingKey", KeyCode.P, "Key to send a world ping marker at your cursor position");
+            CfgAutoReconnect = Config.Bind("Network", "AutoReconnect", true, "Automatically attempt to reconnect to the host after unexpected disconnects");
+            CfgLanDiscovery = Config.Bind("Network", "LanDiscovery", true, "Broadcast and discover LAN co-op hosts automatically on the local network");
 
             _session = new CoopSession();
 

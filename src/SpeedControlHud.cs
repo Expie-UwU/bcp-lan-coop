@@ -104,7 +104,7 @@ namespace BcpLanCoop
                 SetDropdownOpen(false, false);
             }
 
-            if (_isOpen && Time.frameCount != _openedFrame && Input.GetMouseButtonDown(0))
+            if (_isOpen && Time.frameCount != _openedFrame && (Input.GetMouseButtonDown(0) || Input.GetMouseButtonDown(1)))
             {
                 Vector2 mousePos = Input.mousePosition;
                 Camera cam = GetCanvasCamera();
@@ -427,6 +427,7 @@ namespace BcpLanCoop
             leftRt.sizeDelta = new Vector2(6f, 2f);
             leftRt.localRotation = Quaternion.Euler(0f, 0f, -45f);
             _chevronLeftBar = leftGo.GetComponent<Image>();
+            _chevronLeftBar.color = new Color(0.1f, 0.12f, 0.15f, 0.9f);
             _chevronLeftBar.raycastTarget = false;
 
             GameObject rightGo = new GameObject("BarRight", new Type[] { typeof(RectTransform), typeof(Image) });
@@ -439,6 +440,7 @@ namespace BcpLanCoop
             rightRt.sizeDelta = new Vector2(6f, 2f);
             rightRt.localRotation = Quaternion.Euler(0f, 0f, 45f);
             _chevronRightBar = rightGo.GetComponent<Image>();
+            _chevronRightBar.color = new Color(0.1f, 0.12f, 0.15f, 0.9f);
             _chevronRightBar.raycastTarget = false;
         }
 

@@ -18,7 +18,12 @@ namespace BcpLanCoop.Net
         BridgeDelta = 9,
         CursorIcon = 10,
         BuildPreview = 11,
-        SimSpeed = 12
+        SimSpeed = 12,
+        HeartbeatPing = 13,
+        HeartbeatPong = 14,
+        PlayerName = 15,
+        WorldPing = 16,
+        PauseCommand = 17
     }
 
     public struct LinkRecord
@@ -44,7 +49,7 @@ namespace BcpLanCoop.Net
 
     public static class PacketCodec
     {
-        public const int ProtocolVersion = 5;
+        public const int ProtocolVersion = 6;
         public const int MaxBytesPayload = 8 * 1024 * 1024;
         public const int MaxLinksPerPacket = 16384;
         public const int MaxStringsPerPacket = 16384;
@@ -172,38 +177,49 @@ namespace BcpLanCoop.Net
             reset = br.ReadBoolean();
         }
 
-        public static byte[] BuildCursorPos(float worldX, float worldY, bool visible, string playerName)
+        public static byte[] BuildCursorPos(float worldX, float worldY, bool visible)
         {
-            return Build(PacketType.CursorPos, delegate(BinaryWriter bw)
+            byte[] buf = new byte[10];
+            using (MemoryStream ms = new MemoryStream(buf, 0, buf.Length, true))
+            using (BinaryWriter bw = new BinaryWriter(ms, Encoding.UTF8))
             {
+                bw.Write((byte)PacketType.CursorPos);
                 bw.Write(worldX);
                 bw.Write(worldY);
                 bw.Write(visible);
-                bw.Write(playerName ?? string.Empty);
-            });
+            }
+            return buf;
         }
 
-        public static void ReadCursorPos(BinaryReader br, out float worldX, out float worldY, out bool visible, out string playerName)
+        public static void ReadCursorPos(BinaryReader br, out float worldX, out float worldY, out bool visible)
         {
             worldX = br.ReadSingle();
             worldY = br.ReadSingle();
             visible = br.ReadBoolean();
-            playerName = br.ReadString();
         }
 
-        public static byte[] BuildBridgeDelta(IList<LinkRecord> added, IList<LinkRecord> removed)
+        public static byte[] BuildBridgeDelta(IList<LinkRecord> added, IList<LinkRecord> removed, int expectedLinkCount, uint stateHash)
         {
             return Build(PacketType.BridgeDelta, delegate(BinaryWriter bw)
             {
                 WriteLinkList(bw, added);
                 WriteLinkList(bw, removed);
+                bw.Write(expectedLinkCount);
+                bw.Write(stateHash);
             });
         }
 
-        public static void ReadBridgeDelta(BinaryReader br, out List<LinkRecord> added, out List<LinkRecord> removed)
+        public static void ReadBridgeDelta(
+            BinaryReader br,
+            out List<LinkRecord> added,
+            out List<LinkRecord> removed,
+            out int expectedLinkCount,
+            out uint stateHash)
         {
             added = ReadLinkList(br);
             removed = ReadLinkList(br);
+            expectedLinkCount = br.ReadInt32();
+            stateHash = br.ReadUInt32();
         }
 
         public static byte[] BuildCursorIcon(
@@ -365,6 +381,89 @@ namespace BcpLanCoop.Net
         public static int ReadSimSpeed(BinaryReader br)
         {
             return br.ReadInt32();
+        }
+
+        public static byte[] BuildHeartbeatPing(long ticks)
+        {
+            return BuildInt64Fast(PacketType.HeartbeatPing, ticks);
+        }
+
+        public static long ReadHeartbeatPing(BinaryReader br)
+        {
+            return br.ReadInt64();
+        }
+
+        public static byte[] BuildHeartbeatPong(long ticks)
+        {
+            return BuildInt64Fast(PacketType.HeartbeatPong, ticks);
+        }
+
+        public static long ReadHeartbeatPong(BinaryReader br)
+        {
+            return br.ReadInt64();
+        }
+
+        public static byte[] BuildPlayerName(string name)
+        {
+            return Build(PacketType.PlayerName, delegate(BinaryWriter bw)
+            {
+                bw.Write(name ?? string.Empty);
+            });
+        }
+
+        public static string ReadPlayerName(BinaryReader br)
+        {
+            return br.ReadString();
+        }
+
+        public static byte[] BuildWorldPing(float wx, float wy)
+        {
+            byte[] buf = new byte[9];
+            using (MemoryStream ms = new MemoryStream(buf, 0, buf.Length, true))
+            using (BinaryWriter bw = new BinaryWriter(ms, Encoding.UTF8))
+            {
+                bw.Write((byte)PacketType.WorldPing);
+                bw.Write(wx);
+                bw.Write(wy);
+            }
+            return buf;
+        }
+
+        public static void ReadWorldPing(BinaryReader br, out float wx, out float wy)
+        {
+            wx = br.ReadSingle();
+            wy = br.ReadSingle();
+        }
+
+        public static byte[] BuildPauseCommand(bool paused, bool reset)
+        {
+            byte[] buf = new byte[3];
+            buf[0] = (byte)PacketType.PauseCommand;
+            buf[1] = paused ? (byte)1 : (byte)0;
+            buf[2] = reset ? (byte)1 : (byte)0;
+            return buf;
+        }
+
+        public static void ReadPauseCommand(BinaryReader br, out bool paused, out bool reset)
+        {
+            paused = br.ReadBoolean();
+            reset = br.ReadBoolean();
+        }
+
+        private static byte[] BuildInt64Fast(PacketType type, long value)
+        {
+            byte[] buf = new byte[9];
+            buf[0] = (byte)type;
+            ulong u = (ulong)value;
+            buf[1] = (byte)(u & 0xFF);
+            buf[2] = (byte)((u >> 8) & 0xFF);
+            buf[3] = (byte)((u >> 16) & 0xFF);
+            buf[4] = (byte)((u >> 24) & 0xFF);
+            buf[5] = (byte)((u >> 32) & 0xFF);
+            buf[6] = (byte)((u >> 40) & 0xFF);
+            buf[7] = (byte)((u >> 48) & 0xFF);
+            buf[8] = (byte)((u >> 56) & 0xFF);
+            return buf;
         }
 
         private static void WriteLinkList(BinaryWriter bw, IList<LinkRecord> list)

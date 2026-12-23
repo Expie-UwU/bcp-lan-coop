@@ -320,6 +320,30 @@ namespace BcpLanCoop.Patches
             }
         }
 
+        [HarmonyPatch(typeof(LevelStateManager), "Pause", new Type[0])]
+        [HarmonyPostfix]
+        private static void LevelStateManager_Pause_Postfix()
+        {
+            CoopSession session = CoopSession.Instance;
+            if (session == null || !session.IsConnected || session.IsApplyingRemoteState || session.IsClientTransitioningLevel())
+            {
+                return;
+            }
+            session.NotifyPauseStateChanged(true, false);
+        }
+
+        [HarmonyPatch(typeof(LevelStateManager), "UnPause", new Type[] { typeof(bool) })]
+        [HarmonyPostfix]
+        private static void LevelStateManager_UnPause_Postfix(bool reset)
+        {
+            CoopSession session = CoopSession.Instance;
+            if (session == null || !session.IsConnected || session.IsApplyingRemoteState || session.IsClientTransitioningLevel())
+            {
+                return;
+            }
+            session.NotifyPauseStateChanged(false, reset);
+        }
+
         [HarmonyPatch(typeof(BridgeBuilder), "SetCurrentBuildType")]
         [HarmonyPostfix]
         private static void BridgeBuilder_SetCurrentBuildType_Postfix()

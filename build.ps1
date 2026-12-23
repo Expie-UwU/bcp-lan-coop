@@ -43,14 +43,13 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDll = Join-Path $OutDir "BcpLanCoop.dll"
 
 $Sources = @(
-    (Join-Path $ProjectDir "src/Net/PacketCodec.cs"),
-    (Join-Path $ProjectDir "src/Net/LanTransport.cs"),
-    (Join-Path $ProjectDir "src/CursorDecoder.cs"),
-    (Join-Path $ProjectDir "src/SpeedControlHud.cs"),
-    (Join-Path $ProjectDir "src/Patches/CoopPatches.cs"),
-    (Join-Path $ProjectDir "src/CoopSession.cs"),
-    (Join-Path $ProjectDir "src/Plugin.cs")
+    Get-ChildItem -Path (Join-Path $ProjectDir "src") -Filter "*.cs" -Recurse |
+        Sort-Object FullName |
+        ForEach-Object { $_.FullName }
 )
+if ($Sources.Count -eq 0) {
+    throw "No .cs source files found under $(Join-Path $ProjectDir 'src')"
+}
 
 $Refs = @(
     (Join-Path $Corlib "mscorlib.dll"),
@@ -84,6 +83,8 @@ $ArgsList = @(
     "/target:library",
     "/platform:anycpu",
     "/optimize+",
+    "/debug:pdbonly",
+    "/warn:4",
     "/langversion:5",
     "/out:$OutDll"
 )
@@ -105,10 +106,12 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "Built $OutDll successfully."
 
 if ($Package) {
-    $Version = "1.7.1"
-    $PluginCs = Get-Content (Join-Path $ProjectDir "src/Plugin.cs") -Raw
+    $PluginCsPath = Join-Path $ProjectDir "src/Plugin.cs"
+    $PluginCs = Get-Content $PluginCsPath -Raw
     if ($PluginCs -match 'PluginVersion\s*=\s*"([^"]+)"') {
         $Version = $Matches[1]
+    } else {
+        throw "Failed to parse PluginVersion from $PluginCsPath"
     }
 
     $DistDir = Join-Path $ProjectDir "dist"
