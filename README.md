@@ -41,6 +41,17 @@ A BepInEx 6 (Mono) 2-player real-time LAN / VPN co-op mod for **Bridge Construct
 2. **Client**: Click a discovered LAN host, or enter the Host's IP and Port `27055`, then click **Join**.
 3. The Client automatically follows the Host into levels and returns to the menu with the Host.
 
+## Controls & Hotkeys
+
+| Key / Action | Effect |
+| --- | --- |
+| `F8` | Show / hide the LAN Co-op overlay (`ToggleOverlayKey`) |
+| `1` / `2` / `3` | Switch material in Build mode: **Construction (Steel)** / **Road (Steel)** / **Cable** |
+| `Ctrl + Click` | Auto-build nearest non-crossing dashed struts when placing Steel beams |
+| `[` / `]` | Step simulation speed down / up (`1x / 2x / 3x / 5x`), synced over LAN |
+| `MMB` (Middle-Click) | Quick click drops a World Ping at cursor; hold & drag still pans the camera (`PingKey`) |
+| `G` | Smoothly jump camera to your partner or latest remote ping (`JumpToPartnerKey`) |
+
 ## Building from Source
 
 Requires Windows (.NET Framework 4.x `csc.exe`) and a local installation of **Bridge Constructor Portal** with BepInEx 6 Mono installed in the game directory.
@@ -59,9 +70,11 @@ Requires Windows (.NET Framework 4.x `csc.exe`) and a local installation of **Br
 ## Project Structure
 
 - `src/Plugin.cs` — BepInEx plugin entry point and configuration bindings.
-- `src/CoopSession.cs` — Co-op session state machine, bridge/state sync, IMGUI overlay, cursor rendering, and smart auto-strut logic.
-- `src/Patches/CoopPatches.cs` — Harmony patches for level/profile/bridge/input hooks.
-- `src/Net/LanTransport.cs` — Non-blocking TCP host/client transport with main-thread dispatch queue.
-- `src/Net/PacketCodec.cs` — Binary packet serialization and validation.
+- `src/CoopSession.cs` — Co-op session state machine, bridge/state/pause sync, auto-reconnect, IMGUI overlay, cursor & ping rendering, procedural audio cues, and smart auto-strut logic.
+- `src/Patches/CoopPatches.cs` — Harmony patches for level/profile/bridge/pause/input hooks (including F8 click-through blocking).
+- `src/Net/LanTransport.cs` — Non-blocking TCP host/client transport with monotonic heartbeat/RTT, coalesced receive slots, zombie-peer eviction, and main-thread dispatch queue.
+- `src/Net/LanDiscovery.cs` — UDP `27056` multi-NIC LAN host beacon and discovery listener with self-beacon filtering.
+- `src/Net/PacketCodec.cs` — Binary Protocol v6 packet serialization and bounds validation.
 - `src/CursorDecoder.cs` — Decoder for `PNG`, `JPG`, `ICO`, `CUR`, and animated RIFF `ANI` cursors.
 - `src/SpeedControlHud.cs` — In-game Unity UI simulation speed selector attached next to Pause.
+- `tests/BcpLanCoop.Tests.cs` — Headless automated tests for codec, transport, discovery, hash, and geometry helpers (`build.ps1 -Test`).
