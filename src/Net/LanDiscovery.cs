@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -25,6 +26,8 @@ namespace BcpLanCoop.Net
 
         private static readonly byte[] MagicBytes = new byte[] { (byte)'B', (byte)'C', (byte)'P', (byte)'1' };
 
+        private readonly int _instanceId;
+        private readonly object _socketLock = new object();
         private readonly object _hostsLock = new object();
         private readonly List<DiscoveredHost> _hosts = new List<DiscoveredHost>();
 
@@ -40,6 +43,13 @@ namespace BcpLanCoop.Net
         private int _discoveryEpoch;
         private UdpClient _listenClient;
         private Thread _listenThread;
+        private bool _loggedDiscoveryBindWarning;
+
+        public LanDiscovery()
+        {
+            int id = Guid.NewGuid().GetHashCode();
+            _instanceId = id != 0 ? id : 1;
+        }
 
         public bool IsBeaconRunning
         {
@@ -60,8 +70,12 @@ namespace BcpLanCoop.Net
             _beaconHostName = string.IsNullOrEmpty(hostName) ? "Host" : hostName;
             _beaconLevelName = levelName ?? string.Empty;
 
-            int epoch = Interlocked.Increment(ref _beaconEpoch);
-            _beaconRunning = true;
+            int epoch;
+            lock (_socketLock)
+            {
+                epoch = Interlocked.Increment(ref _beaconEpoch);
+                _beaconRunning = true;
+            }
 
             _beaconThread = new Thread(delegate() { BeaconLoop(epoch); });
             _beaconThread.IsBackground = true;
@@ -76,10 +90,14 @@ namespace BcpLanCoop.Net
 
         public void StopHostBeacon()
         {
-            Interlocked.Increment(ref _beaconEpoch);
-            _beaconRunning = false;
-            UdpClient c = _beaconClient;
-            _beaconClient = null;
+            UdpClient c;
+            lock (_socketLock)
+            {
+                Interlocked.Increment(ref _beaconEpoch);
+                _beaconRunning = false;
+                c = _beaconClient;
+                _beaconClient = null;
+            }
             if (c != null)
             {
                 try { c.Close(); } catch { }
@@ -88,11 +106,13 @@ namespace BcpLanCoop.Net
 
         public void StartDiscovery()
         {
-            if (_discoveryRunning) return;
-            StopDiscovery();
-
-            int epoch = Interlocked.Increment(ref _discoveryEpoch);
-            _discoveryRunning = true;
+            int epoch;
+            lock (_socketLock)
+            {
+                if (_discoveryRunning) return;
+                epoch = Interlocked.Increment(ref _discoveryEpoch);
+                _discoveryRunning = true;
+            }
 
             _listenThread = new Thread(delegate() { DiscoveryLoop(epoch); });
             _listenThread.IsBackground = true;
@@ -101,10 +121,14 @@ namespace BcpLanCoop.Net
 
         public void StopDiscovery()
         {
-            Interlocked.Increment(ref _discoveryEpoch);
-            _discoveryRunning = false;
-            UdpClient c = _listenClient;
-            _listenClient = null;
+            UdpClient c;
+            lock (_socketLock)
+            {
+                Interlocked.Increment(ref _discoveryEpoch);
+                _discoveryRunning = false;
+                c = _listenClient;
+                _listenClient = null;
+            }
             if (c != null)
             {
                 try { c.Close(); } catch { }
@@ -161,16 +185,41 @@ namespace BcpLanCoop.Net
                     udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                 }
                 catch { }
-                _beaconClient = udp;
 
-                IPEndPoint broadcastEp = new IPEndPoint(IPAddress.Broadcast, DiscoveryPort);
+                lock (_socketLock)
+                {
+                    if (!_beaconRunning || Thread.VolatileRead(ref _beaconEpoch) != epoch)
+                    {
+                        try { udp.Close(); } catch { }
+                        udp = null;
+                        return;
+                    }
+                    _beaconClient = udp;
+                }
+
+                List<IPEndPoint> targets = null;
+                int refreshCounter = 0;
 
                 while (_beaconRunning && Thread.VolatileRead(ref _beaconEpoch) == epoch)
                 {
                     try
                     {
-                        byte[] payload = BuildBeaconPayload(_beaconTcpPort, _beaconHostName, _beaconLevelName);
-                        udp.Send(payload, payload.Length, broadcastEp);
+                        if (targets == null || refreshCounter <= 0)
+                        {
+                            targets = GetBroadcastEndpoints();
+                            refreshCounter = 6;
+                        }
+                        refreshCounter--;
+
+                        byte[] payload = BuildBeaconPayload(_beaconTcpPort, _beaconHostName, _beaconLevelName, _instanceId);
+                        for (int i = 0; i < targets.Count; i++)
+                        {
+                            try
+                            {
+                                udp.Send(payload, payload.Length, targets[i]);
+                            }
+                            catch { }
+                        }
                     }
                     catch { }
 
@@ -185,9 +234,16 @@ namespace BcpLanCoop.Net
             catch { }
             finally
             {
-                if (ReferenceEquals(_beaconClient, udp))
+                lock (_socketLock)
                 {
-                    _beaconClient = null;
+                    if (ReferenceEquals(_beaconClient, udp))
+                    {
+                        _beaconClient = null;
+                    }
+                    if (Thread.VolatileRead(ref _beaconEpoch) == epoch)
+                    {
+                        _beaconRunning = false;
+                    }
                 }
                 if (udp != null)
                 {
@@ -207,7 +263,17 @@ namespace BcpLanCoop.Net
                 udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                 udp.Client.Bind(new IPEndPoint(IPAddress.Any, DiscoveryPort));
                 udp.Client.ReceiveTimeout = 500;
-                _listenClient = udp;
+
+                lock (_socketLock)
+                {
+                    if (!_discoveryRunning || Thread.VolatileRead(ref _discoveryEpoch) != epoch)
+                    {
+                        try { udp.Close(); } catch { }
+                        udp = null;
+                        return;
+                    }
+                    _listenClient = udp;
+                }
 
                 while (_discoveryRunning && Thread.VolatileRead(ref _discoveryEpoch) == epoch)
                 {
@@ -221,11 +287,16 @@ namespace BcpLanCoop.Net
                         int tcpPort;
                         string hostName;
                         string levelName;
-                        if (!TryParseBeaconPayload(data, out protoVer, out tcpPort, out hostName, out levelName))
+                        int senderInstanceId;
+                        if (!TryParseBeaconPayload(data, out protoVer, out tcpPort, out hostName, out levelName, out senderInstanceId))
                         {
                             continue;
                         }
                         if (protoVer != PacketCodec.ProtocolVersion)
+                        {
+                            continue;
+                        }
+                        if (senderInstanceId != 0 && senderInstanceId == _instanceId)
                         {
                             continue;
                         }
@@ -246,18 +317,94 @@ namespace BcpLanCoop.Net
                     catch { }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                if (_discoveryRunning && Thread.VolatileRead(ref _discoveryEpoch) == epoch && !_loggedDiscoveryBindWarning)
+                {
+                    _loggedDiscoveryBindWarning = true;
+                    if (Plugin.Log != null)
+                    {
+                        Plugin.Log.LogWarning("LanDiscovery UDP bind/listen failed on port " + DiscoveryPort + ": " + ex.Message);
+                    }
+                }
+            }
             finally
             {
-                if (ReferenceEquals(_listenClient, udp))
+                lock (_socketLock)
                 {
-                    _listenClient = null;
+                    if (ReferenceEquals(_listenClient, udp))
+                    {
+                        _listenClient = null;
+                    }
+                    if (Thread.VolatileRead(ref _discoveryEpoch) == epoch)
+                    {
+                        _discoveryRunning = false;
+                    }
                 }
                 if (udp != null)
                 {
                     try { udp.Close(); } catch { }
                 }
             }
+        }
+
+        private static List<IPEndPoint> GetBroadcastEndpoints()
+        {
+            List<IPEndPoint> endpoints = new List<IPEndPoint>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface nic = nics[i];
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    if (props == null) continue;
+                    UnicastIPAddressInformationCollection addrs = props.UnicastAddresses;
+                    for (int j = 0; j < addrs.Count; j++)
+                    {
+                        UnicastIPAddressInformation ua = addrs[j];
+                        if (ua == null || ua.Address == null) continue;
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+
+                        byte[] ipBytes = ua.Address.GetAddressBytes();
+                        if (ipBytes == null || ipBytes.Length != 4) continue;
+                        if (ipBytes[0] == 127 || (ipBytes[0] == 169 && ipBytes[1] == 254)) continue;
+
+                        IPAddress mask = null;
+                        try { mask = ua.IPv4Mask; } catch { }
+                        if (mask == null) continue;
+                        byte[] maskBytes = mask.GetAddressBytes();
+                        if (maskBytes == null || maskBytes.Length != 4) continue;
+
+                        byte[] bcastBytes = new byte[4];
+                        bcastBytes[0] = (byte)(ipBytes[0] | ~maskBytes[0]);
+                        bcastBytes[1] = (byte)(ipBytes[1] | ~maskBytes[1]);
+                        bcastBytes[2] = (byte)(ipBytes[2] | ~maskBytes[2]);
+                        bcastBytes[3] = (byte)(ipBytes[3] | ~maskBytes[3]);
+
+                        IPAddress bcastAddr = new IPAddress(bcastBytes);
+                        string key = bcastAddr.ToString();
+                        if (seen.Add(key))
+                        {
+                            endpoints.Add(new IPEndPoint(bcastAddr, DiscoveryPort));
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            string globalKey = IPAddress.Broadcast.ToString();
+            if (seen.Add(globalKey))
+            {
+                endpoints.Add(new IPEndPoint(IPAddress.Broadcast, DiscoveryPort));
+            }
+
+            return endpoints;
         }
 
         private void UpsertHost(string ip, int tcpPort, string hostName, string levelName, long seenTicks)
@@ -288,7 +435,7 @@ namespace BcpLanCoop.Net
             }
         }
 
-        private static byte[] BuildBeaconPayload(int tcpPort, string hostName, string levelName)
+        private static byte[] BuildBeaconPayload(int tcpPort, string hostName, string levelName, int instanceId)
         {
             string safeHost = hostName ?? "Host";
             if (safeHost.Length > 48) safeHost = safeHost.Substring(0, 48);
@@ -303,6 +450,7 @@ namespace BcpLanCoop.Net
                 bw.Write(tcpPort);
                 bw.Write(safeHost);
                 bw.Write(safeLevel);
+                bw.Write(instanceId);
                 bw.Flush();
                 return ms.ToArray();
             }
@@ -313,12 +461,14 @@ namespace BcpLanCoop.Net
             out int protoVer,
             out int tcpPort,
             out string hostName,
-            out string levelName)
+            out string levelName,
+            out int senderInstanceId)
         {
             protoVer = 0;
             tcpPort = 0;
             hostName = string.Empty;
             levelName = string.Empty;
+            senderInstanceId = 0;
 
             if (data.Length < 12 || data.Length > 512) return false;
             if (data[0] != MagicBytes[0] || data[1] != MagicBytes[1] || data[2] != MagicBytes[2] || data[3] != MagicBytes[3])
@@ -338,6 +488,10 @@ namespace BcpLanCoop.Net
                     levelName = br.ReadString();
                     if (hostName != null && hostName.Length > 48) hostName = hostName.Substring(0, 48);
                     if (levelName != null && levelName.Length > 96) levelName = levelName.Substring(0, 96);
+                    if (ms.Position + 4 <= ms.Length)
+                    {
+                        senderInstanceId = br.ReadInt32();
+                    }
                     return true;
                 }
             }

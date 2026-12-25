@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -20,10 +21,13 @@ namespace BcpLanCoop.Net
         public const int MaxPacketBytes = 8 * 1024 * 1024;
         private const int SoftEphemeralQueueLimit = 64;
         private const int HardSendQueueLimit = 2048;
+        private const int MaxRecvQueueLimit = 4096;
+        private const int MaxReusableSendBufBytes = 65536;
         private const int WriteTimeoutMs = 5000;
-        private const long HeartbeatIntervalTicks = 2L * TimeSpan.TicksPerSecond;
-        private const long HeartbeatTimeoutTicks = 8L * TimeSpan.TicksPerSecond;
-        private const long ZombieIdleTicks = 4L * TimeSpan.TicksPerSecond;
+        private static readonly long StopwatchFreq = Math.Max(1L, Stopwatch.Frequency);
+        private static readonly long HeartbeatIntervalTicks = StopwatchFreq * 2L;
+        private static readonly long HeartbeatTimeoutTicks = StopwatchFreq * 8L;
+        private static readonly long ZombieIdleTicks = StopwatchFreq * 4L;
 
         private readonly object _queueLock = new object();
         private List<Action> _mainThreadQueue = new List<Action>();
@@ -39,7 +43,7 @@ namespace BcpLanCoop.Net
         private int _sendHead;
         private readonly object _sendLock = new object();
 
-        private TcpListener _listener;
+        private volatile TcpListener _listener;
         private volatile TcpClient _peerClient;
         private NetworkStream _peerStream;
         private Thread _acceptThread;
@@ -50,7 +54,7 @@ namespace BcpLanCoop.Net
         private int _sessionEpoch;
         private long _lastRecvTicks;
         private long _lastPingSentTicks;
-        private volatile int _rttMs;
+        private volatile int _rttMs = -1;
         private volatile int _pendingSendCount;
 
         public CoopRole Role { get; private set; }
@@ -198,7 +202,7 @@ namespace BcpLanCoop.Net
             Role = CoopRole.None;
             RemoteEndpointText = string.Empty;
             LastDisconnectWasUnexpected = false;
-            _rttMs = 0;
+            _rttMs = -1;
 
             if (_listener != null)
             {
@@ -370,13 +374,13 @@ namespace BcpLanCoop.Net
             TcpClient activePeer = _peerClient;
             if (activePeer != null && _running)
             {
-                long nowTicks = DateTime.UtcNow.Ticks;
+                long nowTicks = Stopwatch.GetTimestamp();
                 long lastRecv = Interlocked.Read(ref _lastRecvTicks);
                 if (lastRecv > 0 && (nowTicks - lastRecv) > HeartbeatTimeoutTicks)
                 {
                     HandleDisconnectForClient(activePeer, "Connection timed out (peer unresponsive)", true);
                 }
-                else if (nowTicks - _lastPingSentTicks >= HeartbeatIntervalTicks)
+                else if (_lastPingSentTicks == 0 || (nowTicks - _lastPingSentTicks) >= HeartbeatIntervalTicks)
                 {
                     _lastPingSentTicks = nowTicks;
                     Send(PacketCodec.BuildHeartbeatPing(nowTicks));
@@ -480,7 +484,7 @@ namespace BcpLanCoop.Net
             }
 
             long lastRecv = Interlocked.Read(ref _lastRecvTicks);
-            if (lastRecv > 0 && (DateTime.UtcNow.Ticks - lastRecv) > ZombieIdleTicks)
+            if (lastRecv > 0 && (Stopwatch.GetTimestamp() - lastRecv) > ZombieIdleTicks)
             {
                 return false;
             }
@@ -529,7 +533,7 @@ namespace BcpLanCoop.Net
             }
             catch { }
 
-            long nowTicks = DateTime.UtcNow.Ticks;
+            long nowTicks = Stopwatch.GetTimestamp();
             lock (_sendLock)
             {
                 if (!_running || Thread.VolatileRead(ref _sessionEpoch) != epoch)
@@ -544,9 +548,9 @@ namespace BcpLanCoop.Net
                 _sendQueue.Clear();
                 _sendHead = 0;
                 _pendingSendCount = 0;
-                _rttMs = 0;
+                _rttMs = -1;
                 Interlocked.Exchange(ref _lastRecvTicks, nowTicks);
-                _lastPingSentTicks = nowTicks;
+                _lastPingSentTicks = 0;
                 Monitor.PulseAll(_sendLock);
             }
 
@@ -608,23 +612,36 @@ namespace BcpLanCoop.Net
 
                     int len = payload.Length;
                     int totalLen = 4 + len;
-                    if (sendBuf.Length < totalLen)
+                    if (totalLen <= MaxReusableSendBufBytes)
                     {
-                        int newCap = sendBuf.Length;
-                        while (newCap < totalLen && newCap < MaxPacketBytes + 4)
+                        if (sendBuf.Length < totalLen)
                         {
-                            newCap = newCap <= (MaxPacketBytes + 4) / 2 ? newCap * 2 : totalLen;
+                            int newCap = sendBuf.Length;
+                            while (newCap < totalLen && newCap < MaxReusableSendBufBytes)
+                            {
+                                newCap = newCap <= MaxReusableSendBufBytes / 2 ? newCap * 2 : MaxReusableSendBufBytes;
+                            }
+                            if (newCap < totalLen) newCap = totalLen;
+                            sendBuf = new byte[newCap];
                         }
-                        if (newCap < totalLen) newCap = totalLen;
-                        sendBuf = new byte[newCap];
-                    }
 
-                    sendBuf[0] = (byte)(len & 0xFF);
-                    sendBuf[1] = (byte)((len >> 8) & 0xFF);
-                    sendBuf[2] = (byte)((len >> 16) & 0xFF);
-                    sendBuf[3] = (byte)((len >> 24) & 0xFF);
-                    Buffer.BlockCopy(payload, 0, sendBuf, 4, len);
-                    stream.Write(sendBuf, 0, totalLen);
+                        sendBuf[0] = (byte)(len & 0xFF);
+                        sendBuf[1] = (byte)((len >> 8) & 0xFF);
+                        sendBuf[2] = (byte)((len >> 16) & 0xFF);
+                        sendBuf[3] = (byte)((len >> 24) & 0xFF);
+                        Buffer.BlockCopy(payload, 0, sendBuf, 4, len);
+                        stream.Write(sendBuf, 0, totalLen);
+                    }
+                    else
+                    {
+                        byte[] bigBuf = new byte[totalLen];
+                        bigBuf[0] = (byte)(len & 0xFF);
+                        bigBuf[1] = (byte)((len >> 8) & 0xFF);
+                        bigBuf[2] = (byte)((len >> 16) & 0xFF);
+                        bigBuf[3] = (byte)((len >> 24) & 0xFF);
+                        Buffer.BlockCopy(payload, 0, bigBuf, 4, len);
+                        stream.Write(bigBuf, 0, totalLen);
+                    }
                 }
             }
             catch (Exception ex)
@@ -669,7 +686,7 @@ namespace BcpLanCoop.Net
                         break;
                     }
 
-                    long recvNow = DateTime.UtcNow.Ticks;
+                    long recvNow = Stopwatch.GetTimestamp();
                     Interlocked.Exchange(ref _lastRecvTicks, recvNow);
 
                     PacketType pktType = (PacketType)buf[0];
@@ -682,13 +699,14 @@ namespace BcpLanCoop.Net
                     if (pktType == PacketType.HeartbeatPong && buf.Length >= 9)
                     {
                         long sentTicks = ReadInt64LE(buf, 1);
-                        long elapsedMs = (recvNow - sentTicks) / TimeSpan.TicksPerMillisecond;
-                        if (elapsedMs < 0) elapsedMs = 0;
+                        long deltaTicks = recvNow - sentTicks;
+                        long elapsedMs = deltaTicks > 0 ? ((deltaTicks * 1000L) / StopwatchFreq) : 0L;
                         if (elapsedMs > 99999) elapsedMs = 99999;
                         _rttMs = (int)elapsedMs;
                         continue;
                     }
 
+                    bool recvOverflow = false;
                     lock (_recvLock)
                     {
                         if (!IsCurrentPeer(client, epoch)) break;
@@ -700,10 +718,24 @@ namespace BcpLanCoop.Net
                         {
                             _latestPreviewPacket = buf;
                         }
+                        else if (_recvQueue.Count >= MaxRecvQueueLimit)
+                        {
+                            recvOverflow = true;
+                        }
                         else
                         {
                             _recvQueue.Add(buf);
                         }
+                    }
+
+                    if (recvOverflow)
+                    {
+                        EnqueueMain(delegate()
+                        {
+                            if (Thread.VolatileRead(ref _sessionEpoch) != epoch) return;
+                            HandleDisconnectForClient(client, "Receive queue overflow", true);
+                        });
+                        return;
                     }
                 }
             }
@@ -761,7 +793,7 @@ namespace BcpLanCoop.Net
         private void HandleDisconnect(string reason, bool unexpected)
         {
             LastDisconnectWasUnexpected = unexpected;
-            _rttMs = 0;
+            _rttMs = -1;
             ClosePeer();
             ClearRecvQueues();
 

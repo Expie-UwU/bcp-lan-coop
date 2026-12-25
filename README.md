@@ -1,22 +1,22 @@
-# Bridge Constructor Portal — LAN Co-op Mod (v1.8.0)
+# Bridge Constructor Portal — LAN Co-op Mod (v1.8.1)
 
 A BepInEx 6 (Mono) 2-player real-time LAN / VPN co-op mod for **Bridge Constructor Portal**, enabling shared bridge building, live friend cursors & build previews, world pings, campaign progression mirroring, synchronized simulation/drive/pause states, and quality-of-life building tools.
 
 ## Features
 
-- **Real-time 2-player LAN Co-op** (works over LAN, Radmin VPN, ZeroTier, Hamachi, or port forwarding on TCP port `27055` by default):
-  - **LAN Auto-Discovery**: Automatically discovers local LAN hosts in the `F8` menu for one-click joining.
-  - **Per-IP Copy & Live RTT Diagnostics**: Individual **Copy** buttons for each detected LAN/VPN adapter IP, plus live RTT/sync diagnostics in `F8`.
-  - **Client Auto-Reconnect**: Automatically retries connecting after unexpected drops (configurable via `AutoReconnect`).
+- **Real-time 2-player LAN Co-op** (Protocol v6, wire-compatible with `v1.8.0`; works over LAN, Radmin VPN, ZeroTier, Hamachi, or port forwarding on TCP port `27055` by default):
+  - **Multi-NIC LAN Auto-Discovery**: Automatically discovers local LAN hosts across subnets in the `F8` menu for one-click joining (with self-beacon filtering).
+  - **Per-IP Copy, F8 Click-Through Protection & Live RTT Diagnostics**: Individual **Copy** buttons for each detected LAN/VPN adapter IP, scroll-safe 720p layout, full click-through blocking to the bridge editor, and live RTT/sync diagnostics in `F8`.
+  - **Client Auto-Reconnect & Rejoin Recovery**: Automatically retries connecting after unexpected drops (`AutoReconnect`), plus a **Rejoin Host Level** button in `F8` if the Client manually exited to the menu.
 - **Host Progress Mirroring & Save Protection**:
   - Levels and packages unlocked on the Host are mirrored for the Client.
   - Client's local campaign profile is protected by default (`SaveClientProgress = false`), with an optional toggle in the `F8` menu.
 - **Live Bridge, Portal & Pause Sync**:
-  - Incremental bridge link deltas (`BridgeDelta`), full snapshots (`BridgeSnapshot`), editor/portal objects (`EditorObjectsSnapshot`), and Build / Simulate / Drive / Pause & Unpause state transitions.
+  - Incremental bridge link deltas (`BridgeDelta`) with improved simultaneous build sync & self-healing reconciliation, full snapshots (`BridgeSnapshot`), editor/portal objects (`EditorObjectsSnapshot`), and Build / Simulate / Drive / Pause & Unpause state transitions.
   - Automatic resync on reconnect or level transitions, plus a manual **Sync Bridge Now** button.
-- **Live Friend Cursor, World Pings & Build Preview**:
-  - Smoothly interpolated friend cursor with player nameplate, off-screen partner edge arrow, and live ghost preview of beams/cables they are placing.
-  - **World Ping (`P`)**: Drops a visible timed ping ring at your cursor position for your partner (rebindable via `PingKey`).
+- **Live Friend Cursor, World Pings, Camera Jump & Build Preview**:
+  - Smoothly interpolated friend cursor with player nameplate, off-screen partner edge arrow, live ghost preview of beams/cables they are placing, and brief visual highlight flashes on beams added/removed by your partner.
+  - **World Ping (`MMB` / Middle-Click) & Jump-to-Partner Camera (`G`)**: Quick middle-click (drag still pans the camera) to drop a visible timed ping ring at your cursor (`PingKey = Mouse2`), jump the camera straight to your partner or latest ping (`JumpToPartnerKey`), and hear subtle toggleable procedural audio cues on ping, connect, and disconnect (`CoopAudioCues`).
   - **Compact Co-op Status HUD & Toasts**: Persistent minimal status pill and event toasts when the `F8` menu is closed (toggleable via `ShowCoopHud`).
   - Custom cursor support (`PNG`, `JPG`, `CUR`, `ICO`, and animated `ANI` cursors) with hotspot detection, in-menu preset cycler & live hotspot preview, `24`/`32`/`48 px` sizing, and automatic network sync to your friend.
 - **Simulation Speed HUD & Hotkeys**:
@@ -48,6 +48,9 @@ Requires Windows (.NET Framework 4.x `csc.exe`) and a local installation of **Br
 ```powershell
 # Compile BcpLanCoop.dll into bin/
 .\build.ps1
+
+# Run automated protocol, transport & discovery tests
+.\build.ps1 -Test
 
 # Or specify custom game path and build a distributable release zip in dist/
 .\build.ps1 -GameDir "D:\SteamLibrary\steamapps\common\Bridge Constructor Portal" -Package

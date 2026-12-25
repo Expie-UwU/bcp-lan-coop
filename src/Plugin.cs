@@ -13,7 +13,7 @@ namespace BcpLanCoop
     {
         public const string PluginGuid = "com.antigravity.bcplancoop";
         public const string PluginName = "BCP LAN Co-op";
-        public const string PluginVersion = "1.8.0";
+        public const string PluginVersion = "1.8.1";
 
         public static ManualLogSource Log;
 
@@ -32,6 +32,8 @@ namespace BcpLanCoop
         public static ConfigEntry<KeyCode> CfgPingKey;
         public static ConfigEntry<bool> CfgAutoReconnect;
         public static ConfigEntry<bool> CfgLanDiscovery;
+        public static ConfigEntry<KeyCode> CfgJumpToPartnerKey;
+        public static ConfigEntry<bool> CfgCoopAudioCues;
 
         private Harmony _harmony;
         private CoopSession _session;
@@ -52,9 +54,11 @@ namespace BcpLanCoop
             CfgNoPauseOnAltTab = Config.Bind("General", "DisablePauseOnAltTab", true, "Keep game running in background and disable auto-pause on Alt+Tab");
             CfgCtrlSmartAutoStrut = Config.Bind("Controls", "CtrlSmartAutoStrut", true, "When holding Ctrl while building, auto-build nearest non-crossing dashed struts");
             CfgShowCoopHud = Config.Bind("UI", "ShowCoopHud", true, "Show compact co-op status pill and event toasts when the F8 menu is closed");
-            CfgPingKey = Config.Bind("Controls", "PingKey", KeyCode.P, "Key to send a world ping marker at your cursor position");
+            CfgPingKey = Config.Bind("Controls", "PingKey", KeyCode.Mouse2, "Key or mouse button to send a world ping marker at your cursor position (default: Mouse2 / middle-click)");
             CfgAutoReconnect = Config.Bind("Network", "AutoReconnect", true, "Automatically attempt to reconnect to the host after unexpected disconnects");
             CfgLanDiscovery = Config.Bind("Network", "LanDiscovery", true, "Broadcast and discover LAN co-op hosts automatically on the local network");
+            CfgJumpToPartnerKey = Config.Bind("Controls", "JumpToPartnerKey", KeyCode.G, "Key to move camera to your partner or latest ping");
+            CfgCoopAudioCues = Config.Bind("Audio", "CoopAudioCues", true, "Play subtle procedural audio cues on world ping, connect, and disconnect");
 
             _session = new CoopSession();
 

@@ -277,7 +277,7 @@ namespace BcpLanCoop.Patches
         private static void LevelStateManager_BuildMode_Prefix(LevelStateManager __instance, bool reset)
         {
             CoopSession session = CoopSession.Instance;
-            if (session == null || !session.IsConnected || session.IsApplyingRemoteState || session.IsClientTransitioningLevel())
+            if (session == null || !session.IsConnected || session.IsApplyingRemoteState || session.IsSuppressingStateSync || session.IsClientTransitioningLevel())
             {
                 return;
             }
@@ -292,7 +292,7 @@ namespace BcpLanCoop.Patches
         private static void LevelStateManager_SimulationMode_Prefix(LevelStateManager __instance, bool reset)
         {
             CoopSession session = CoopSession.Instance;
-            if (session == null || !session.IsConnected || session.IsApplyingRemoteState || session.IsClientTransitioningLevel())
+            if (session == null || !session.IsConnected || session.IsApplyingRemoteState || session.IsSuppressingStateSync || session.IsClientTransitioningLevel())
             {
                 return;
             }
@@ -307,7 +307,7 @@ namespace BcpLanCoop.Patches
         private static void LevelStateManager_DriveMode_Prefix(LevelStateManager __instance, bool reset)
         {
             CoopSession session = CoopSession.Instance;
-            if (session == null || !session.IsConnected || session.IsApplyingRemoteState || session.IsClientTransitioningLevel())
+            if (session == null || !session.IsConnected || session.IsApplyingRemoteState || session.IsSuppressingStateSync || session.IsClientTransitioningLevel())
             {
                 return;
             }
@@ -321,9 +321,17 @@ namespace BcpLanCoop.Patches
         }
 
         [HarmonyPatch(typeof(LevelStateManager), "Pause", new Type[0])]
-        [HarmonyPostfix]
-        private static void LevelStateManager_Pause_Postfix()
+        [HarmonyPrefix]
+        private static void LevelStateManager_Pause_Prefix(LevelStateManager __instance, out bool __state)
         {
+            __state = __instance != null && (__instance.state == LevelState.Drive || __instance.state == LevelState.Simulate);
+        }
+
+        [HarmonyPatch(typeof(LevelStateManager), "Pause", new Type[0])]
+        [HarmonyPostfix]
+        private static void LevelStateManager_Pause_Postfix(bool __state)
+        {
+            if (!__state) return;
             CoopSession session = CoopSession.Instance;
             if (session == null || !session.IsConnected || session.IsApplyingRemoteState || session.IsClientTransitioningLevel())
             {
@@ -333,15 +341,30 @@ namespace BcpLanCoop.Patches
         }
 
         [HarmonyPatch(typeof(LevelStateManager), "UnPause", new Type[] { typeof(bool) })]
-        [HarmonyPostfix]
-        private static void LevelStateManager_UnPause_Postfix(bool reset)
+        [HarmonyPrefix]
+        private static void LevelStateManager_UnPause_Prefix(LevelStateManager __instance, out bool __state)
+        {
+            __state = __instance != null && __instance.state == LevelState.Pause;
+            CoopSession session = CoopSession.Instance;
+            if (session != null)
+            {
+                session.IsSuppressingStateSync = true;
+            }
+        }
+
+        [HarmonyPatch(typeof(LevelStateManager), "UnPause", new Type[] { typeof(bool) })]
+        [HarmonyFinalizer]
+        private static void LevelStateManager_UnPause_Finalizer(bool reset, bool __state, Exception __exception)
         {
             CoopSession session = CoopSession.Instance;
-            if (session == null || !session.IsConnected || session.IsApplyingRemoteState || session.IsClientTransitioningLevel())
+            if (session != null)
             {
-                return;
+                session.IsSuppressingStateSync = false;
             }
-            session.NotifyPauseStateChanged(false, reset);
+            if (__exception == null && __state && session != null && session.IsConnected && !session.IsApplyingRemoteState && !session.IsClientTransitioningLevel())
+            {
+                session.NotifyPauseStateChanged(false, reset);
+            }
         }
 
         [HarmonyPatch(typeof(BridgeBuilder), "SetCurrentBuildType")]
@@ -474,6 +497,16 @@ namespace BcpLanCoop.Patches
         {
             if (CoopSession.IsOverlayTextFieldFocused()) return false;
             return !ShouldBlockDefaultNumberHotkey(key);
+        }
+
+        [HarmonyPatch(typeof(IngameInputActions), "IsPositionBlockedByGui", new Type[0])]
+        [HarmonyPostfix]
+        private static void IngameInputActions_IsPositionBlockedByGui_Postfix(ref bool __result)
+        {
+            if (CoopSession.IsPointerOverOverlay())
+            {
+                __result = true;
+            }
         }
     }
 }

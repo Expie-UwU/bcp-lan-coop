@@ -1,6 +1,7 @@
 param(
     [string]$GameDir = "",
-    [switch]$Package
+    [switch]$Package,
+    [switch]$Test
 )
 
 $ErrorActionPreference = "Stop"
@@ -67,6 +68,7 @@ $Refs = @(
     (Join-Path $Managed "protobuf-net.dll"),
     (Join-Path $Managed "UnityEngine.dll"),
     (Join-Path $Managed "UnityEngine.CoreModule.dll"),
+    (Join-Path $Managed "UnityEngine.AudioModule.dll"),
     (Join-Path $Managed "UnityEngine.IMGUIModule.dll"),
     (Join-Path $Managed "UnityEngine.InputLegacyModule.dll"),
     (Join-Path $Managed "UnityEngine.ImageConversionModule.dll"),
@@ -104,6 +106,48 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Write-Host "Built $OutDll successfully."
+
+if ($Test) {
+    $TestSource = Join-Path $ProjectDir "tests/BcpLanCoop.Tests.cs"
+    if (-not (Test-Path $TestSource)) {
+        throw "Test source not found: $TestSource"
+    }
+
+    $TestExe = Join-Path $OutDir "BcpLanCoop.Tests.exe"
+    $TestPdb = Join-Path $OutDir "BcpLanCoop.Tests.pdb"
+    $TestArgs = @(
+        "/nologo",
+        "/nostdlib+",
+        "/noconfig",
+        "/target:exe",
+        "/platform:anycpu",
+        "/debug:pdbonly",
+        "/warn:4",
+        "/langversion:5",
+        "/out:$TestExe",
+        "/r:$OutDll"
+    )
+    foreach ($r in $Refs) {
+        $TestArgs += "/r:$r"
+    }
+    $TestArgs += $TestSource
+
+    try {
+        & $Csc @TestArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Test compilation failed with exit code $LASTEXITCODE"
+        }
+
+        & $TestExe $OutDir $Managed $BepCore
+        if ($LASTEXITCODE -ne 0) {
+            throw "Tests failed with exit code $LASTEXITCODE"
+        }
+        Write-Host "All tests passed."
+    } finally {
+        if (Test-Path $TestExe) { Remove-Item -Force $TestExe -ErrorAction SilentlyContinue }
+        if (Test-Path $TestPdb) { Remove-Item -Force $TestPdb -ErrorAction SilentlyContinue }
+    }
+}
 
 if ($Package) {
     $PluginCsPath = Join-Path $ProjectDir "src/Plugin.cs"

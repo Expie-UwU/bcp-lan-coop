@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using BcpLanCoop.Net;
 using ClockStone;
 using HarmonyLib;
@@ -63,15 +64,35 @@ namespace BcpLanCoop
             public bool IsLocal;
         }
 
+        public struct RemoteEditFlash
+        {
+            public Vector2 From;
+            public Vector2 To;
+            public bool IsAdded;
+            public float CreatedTime;
+        }
+
+        private static readonly BridgeConstructorSerializer SharedEditorSerializer = new BridgeConstructorSerializer();
+
         public readonly LanTransport Transport = new LanTransport();
         private readonly LanDiscovery _lanDiscovery = new LanDiscovery();
         private readonly List<WorldPingMarker> _activeWorldPings = new List<WorldPingMarker>();
+        private readonly List<RemoteEditFlash> _remoteEditFlashes = new List<RemoteEditFlash>(32);
+        private List<DiscoveredHost> _cachedDiscoveredHosts = new List<DiscoveredHost>();
+        private float _lastDiscoveryPollTime = -10f;
 
         public int AutoResyncCount { get; private set; }
         private float _lastAutoResyncTime = -10f;
+        private float _lastLocalDeltaTime = -10f;
+        private float _lastRemoteDeltaTime = -10f;
+        private bool _hasPendingHashCheck;
+        private int _expectedRemoteLinkCount;
+        private uint _expectedRemoteStateHash;
         private bool _hostWasInPlayableLevel;
         private bool _appliedRunInBackground;
         private float _lastBeaconUpdateTime;
+        private string _lastHostLevelName = string.Empty;
+        private bool _pendingJoinPaused;
 
         private bool _autoReconnectActive;
         private int _autoReconnectAttempt;
@@ -87,6 +108,7 @@ namespace BcpLanCoop
         public bool IsApplyingRemoteBridge { get; private set; }
         public bool IsApplyingRemoteEditorObjects { get; private set; }
         public bool IsApplyingRemoteState { get; private set; }
+        public bool IsSuppressingStateSync { get; set; }
         public bool IsApplyingRemoteNavigation { get; private set; }
         public bool IsRestoringBridge { get; private set; }
         public int CurrentSimulationSpeed { get; private set; }
@@ -187,6 +209,9 @@ namespace BcpLanCoop
         private static readonly string[] SizeLabelsActive = new string[] { "[24]", "[32]", "[48]" };
 
         private float _lastPingSendTime = -10f;
+        private bool _pingMouseDownPending;
+        private Vector3 _pingMouseDownPos;
+        private float _pingMouseDownTime;
         private string _toastText = string.Empty;
         private float _toastExpireTime;
         private Color _toastAccent = new Color(0.22f, 0.72f, 1f, 1f);
@@ -204,8 +229,11 @@ namespace BcpLanCoop
         private int _cursorPresetIndex = -1;
 
         private string _cachedWindowTitle;
+        private KeyCode _cachedToggleKeyForTitle = KeyCode.None;
         private string _cachedToggleHint;
         private KeyCode _cachedToggleKeyForHint = KeyCode.None;
+        private KeyCode _cachedPingKeyForHint = KeyCode.None;
+        private KeyCode _cachedJumpKeyForHint = KeyCode.None;
         private string[] _cachedIpRowLabels;
         private int _cachedIpPort = -1;
         private int _lastDiagRtt = int.MinValue;
@@ -215,6 +243,38 @@ namespace BcpLanCoop
         private string _cachedHudName = string.Empty;
         private int _cachedHudRtt = int.MinValue;
         private string _cachedHudConnectedText = string.Empty;
+        private string _cachedStatusSource;
+        private string _cachedStatusLabel = "Status: Offline";
+        private string _cachedLevelSource;
+        private string _cachedLevelLabel = "Level: Main Menu";
+        private int _cachedReconAttempt = -1;
+        private int _cachedReconRemainSec = -1;
+        private string _cachedReconText = string.Empty;
+        private int _cachedHudReconAttempt = -1;
+        private string _cachedHudReconText = string.Empty;
+        private string[] _cachedDiscoveredHostLabels = new string[0];
+
+        private Vector2 _windowScrollPos;
+        private float _lastWindowContentHeight = WindowMinHeight - 28f;
+
+        private bool _cameraLerpActive;
+        private Vector2 _cameraLerpStart;
+        private Vector2 _cameraLerpTarget;
+        private float _cameraLerpElapsed;
+        private const float CameraLerpDuration = 0.25f;
+
+        private bool _wasPeerConnected;
+        private GCHandle _pingWavHandle;
+        private GCHandle _connectWavHandle;
+        private GCHandle _disconnectWavHandle;
+        private bool _audioInitialized;
+
+        private const uint SndAsync = 0x0001u;
+        private const uint SndNoDefault = 0x0002u;
+        private const uint SndMemory = 0x0004u;
+
+        [DllImport("winmm.dll", SetLastError = false)]
+        private static extern bool PlaySound(IntPtr pszSound, IntPtr hmod, uint fdwSound);
 
         public CoopSession()
         {
@@ -314,6 +374,15 @@ namespace BcpLanCoop
             return s != null && s.ShowWindow && GUIUtility.keyboardControl != 0;
         }
 
+        public static bool IsPointerOverOverlay()
+        {
+            CoopSession s = Instance;
+            if (s == null || !s.ShowWindow) return false;
+            if (s._isDraggingWindow) return true;
+            Vector2 mouseGui = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
+            return s._windowRect.Contains(mouseGui);
+        }
+
         public bool IsTargetUnlockedByHost(ATargetInfo target)
         {
             if (target == null) return false;
@@ -359,6 +428,8 @@ namespace BcpLanCoop
 
             UpdateLanDiscoveryAndReconnect();
             PruneExpiredWorldPings();
+            PruneExpiredRemoteEditFlashes();
+            UpdateDeferredBridgeHashCheck();
 
             KeyCode toggleKey = Plugin.CfgToggleKey != null ? Plugin.CfgToggleKey.Value : KeyCode.F8;
             if (Input.GetKeyDown(toggleKey))
@@ -394,21 +465,58 @@ namespace BcpLanCoop
                     StepSimulationSpeed(speedDelta);
                 }
 
-                KeyCode pingKey = Plugin.CfgPingKey != null ? Plugin.CfgPingKey.Value : KeyCode.P;
-                if (IsConnected
-                    && pingKey != KeyCode.None
-                    && Input.GetKeyDown(pingKey)
-                    && Time.unscaledTime - _lastPingSendTime >= 0.35f
-                    && !IsUiTextFieldFocused())
+                KeyCode pingKey = Plugin.CfgPingKey != null ? Plugin.CfgPingKey.Value : KeyCode.Mouse2;
+                if (pingKey >= KeyCode.Mouse0 && pingKey <= KeyCode.Mouse6)
                 {
-                    bool blockedByWindow = false;
-                    if (ShowWindow && pingKey >= KeyCode.Mouse0 && pingKey <= KeyCode.Mouse6)
+                    if (!IsConnected || IsUiTextFieldFocused())
                     {
-                        Vector2 mouseGui = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
-                        blockedByWindow = _windowRect.Contains(mouseGui);
+                        _pingMouseDownPending = false;
                     }
+                    else
+                    {
+                        if (Input.GetKeyDown(pingKey))
+                        {
+                            if (!IsPointerOverOverlay())
+                            {
+                                _pingMouseDownPending = true;
+                                _pingMouseDownPos = Input.mousePosition;
+                                _pingMouseDownTime = Time.unscaledTime;
+                            }
+                            else
+                            {
+                                _pingMouseDownPending = false;
+                            }
+                        }
 
-                    if (!blockedByWindow && SingletonInitializationBehaviour<BridgeController>.DoesSingletonInstanceExist())
+                        if (_pingMouseDownPending && Input.GetKeyUp(pingKey))
+                        {
+                            _pingMouseDownPending = false;
+                            Vector3 d = Input.mousePosition - _pingMouseDownPos;
+                            if (d.x * d.x + d.y * d.y <= 36f
+                                && Time.unscaledTime - _pingMouseDownTime <= 0.35f
+                                && Time.unscaledTime - _lastPingSendTime >= 0.35f
+                                && !IsPointerOverOverlay()
+                                && SingletonInitializationBehaviour<BridgeController>.DoesSingletonInstanceExist())
+                            {
+                                Vector2 world2 = SingletonInitializationBehaviour<BridgeController>.instance.ScreenToPlane(Input.mousePosition);
+                                if (!float.IsNaN(world2.x) && !float.IsNaN(world2.y) && !float.IsInfinity(world2.x) && !float.IsInfinity(world2.y))
+                                {
+                                    _lastPingSendTime = Time.unscaledTime;
+                                    SendWorldPing(world2);
+                                }
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    _pingMouseDownPending = false;
+                    if (IsConnected
+                        && pingKey != KeyCode.None
+                        && Input.GetKeyDown(pingKey)
+                        && Time.unscaledTime - _lastPingSendTime >= 0.35f
+                        && !IsUiTextFieldFocused()
+                        && SingletonInitializationBehaviour<BridgeController>.DoesSingletonInstanceExist())
                     {
                         Vector2 world2 = SingletonInitializationBehaviour<BridgeController>.instance.ScreenToPlane(Input.mousePosition);
                         if (!float.IsNaN(world2.x) && !float.IsNaN(world2.y) && !float.IsInfinity(world2.x) && !float.IsInfinity(world2.y))
@@ -418,7 +526,22 @@ namespace BcpLanCoop
                         }
                     }
                 }
+
+                KeyCode jumpKey = Plugin.CfgJumpToPartnerKey != null ? Plugin.CfgJumpToPartnerKey.Value : KeyCode.G;
+                if (IsConnected
+                    && jumpKey != KeyCode.None
+                    && Input.GetKeyDown(jumpKey)
+                    && !IsUiTextFieldFocused())
+                {
+                    TryJumpCameraToPartner();
+                }
             }
+            else
+            {
+                _pingMouseDownPending = false;
+            }
+
+            UpdateCameraLerp();
 
             if (Plugin.CfgMaterialHotkeys != null
                 && Plugin.CfgMaterialHotkeys.Value
@@ -654,6 +777,7 @@ namespace BcpLanCoop
             DestroyTexture(ref _defaultArrowTex);
             DestroyTexture(ref _windowBgTex);
             DestroyTexture(ref _pingRingTex);
+            DestroyAudioResources();
 
             if (ReferenceEquals(Instance, this))
             {
@@ -677,7 +801,7 @@ namespace BcpLanCoop
         {
             bool discoveryEnabled = Plugin.CfgLanDiscovery == null || Plugin.CfgLanDiscovery.Value;
 
-            if (IsHost && discoveryEnabled)
+            if (IsHost && !IsConnected && discoveryEnabled)
             {
                 if (!_lanDiscovery.IsBeaconRunning)
                 {
@@ -703,11 +827,26 @@ namespace BcpLanCoop
                 if (!_lanDiscovery.IsDiscoveryRunning)
                 {
                     _lanDiscovery.StartDiscovery();
+                    _lastDiscoveryPollTime = -10f;
+                }
+                if (Time.unscaledTime - _lastDiscoveryPollTime >= 0.5f)
+                {
+                    _lastDiscoveryPollTime = Time.unscaledTime;
+                    _cachedDiscoveredHosts = _lanDiscovery.GetDiscoveredHosts();
+                    RebuildDiscoveredHostLabels();
                 }
             }
-            else if (_lanDiscovery.IsDiscoveryRunning)
+            else
             {
-                _lanDiscovery.StopDiscovery();
+                if (_lanDiscovery.IsDiscoveryRunning)
+                {
+                    _lanDiscovery.StopDiscovery();
+                }
+                if (_cachedDiscoveredHosts.Count > 0)
+                {
+                    _cachedDiscoveredHosts.Clear();
+                    _cachedDiscoveredHostLabels = new string[0];
+                }
             }
 
             if (_autoReconnectActive)
@@ -734,6 +873,101 @@ namespace BcpLanCoop
             }
         }
 
+        public void RejoinHostLevel()
+        {
+            if (!IsClient || !IsConnected || string.IsNullOrEmpty(_lastHostLevelName))
+            {
+                return;
+            }
+            _pendingExitToMenu = false;
+            _pendingInitialLevelState = -1;
+            _pendingJoinPaused = false;
+            _hostUnlockedTargets.Add(_lastHostLevelName);
+            if (IsInPlayableLevel() && string.Equals(GetCurrentLevelName(), _lastHostLevelName, StringComparison.OrdinalIgnoreCase))
+            {
+                _pendingEnterLevelName = null;
+                _awaitingInitialLevelSync = true;
+                _awaitingSyncTimer = 0f;
+                _awaitingSyncRetries = 0;
+                Transport.Send(PacketCodec.BuildEmpty(PacketType.RequestSync));
+            }
+            else
+            {
+                _pendingEnterLevelName = _lastHostLevelName;
+                _awaitingInitialLevelSync = true;
+                _awaitingSyncTimer = 0f;
+                _awaitingSyncRetries = 0;
+            }
+        }
+
+        private void RecordRemoteEditFlash(Vector2 from, Vector2 to, bool isAdded)
+        {
+            if (_remoteEditFlashes.Count >= 32)
+            {
+                _remoteEditFlashes.RemoveAt(0);
+            }
+            RemoteEditFlash flash = new RemoteEditFlash();
+            flash.From = from;
+            flash.To = to;
+            flash.IsAdded = isAdded;
+            flash.CreatedTime = Time.unscaledTime;
+            _remoteEditFlashes.Add(flash);
+        }
+
+        private void PruneExpiredRemoteEditFlashes()
+        {
+            if (_remoteEditFlashes.Count == 0) return;
+            float now = Time.unscaledTime;
+            for (int i = _remoteEditFlashes.Count - 1; i >= 0; i--)
+            {
+                if (now - _remoteEditFlashes[i].CreatedTime > 1.2f)
+                {
+                    _remoteEditFlashes.RemoveAt(i);
+                }
+            }
+        }
+
+        private void UpdateDeferredBridgeHashCheck()
+        {
+            if (!IsClient || !IsConnected || !_hasPendingHashCheck || _bridgeDirty
+                || IsClientTransitioningLevel() || _awaitingInitialLevelSync
+                || !IsInPlayableLevel() || !IsInBuildState())
+            {
+                return;
+            }
+
+            float lastActivity = Mathf.Max(_lastLocalDeltaTime, _lastRemoteDeltaTime);
+            if (Time.unscaledTime - lastActivity < 0.45f)
+            {
+                return;
+            }
+
+            _hasPendingHashCheck = false;
+            if (!SingletonInitializationBehaviour<BridgeController>.DoesSingletonInstanceExist())
+            {
+                return;
+            }
+
+            List<LinkRecord> currentLinks = CaptureCurrentLinks(SingletonInitializationBehaviour<BridgeController>.instance);
+            uint localHash = ComputeBridgeStateHash(currentLinks);
+            if (currentLinks.Count != _expectedRemoteLinkCount || localHash != _expectedRemoteStateHash)
+            {
+                if (Time.unscaledTime - _lastAutoResyncTime >= 1.0f)
+                {
+                    _lastAutoResyncTime = Time.unscaledTime;
+                    AutoResyncCount++;
+                    Transport.Send(PacketCodec.BuildEmpty(PacketType.RequestSync));
+                    ShowToast("Auto-resynced bridge (#" + AutoResyncCount + ")", new Color(1f, 0.8f, 0.25f, 1f), 2.5f);
+                    if (Plugin.Log != null)
+                    {
+                        Plugin.Log.LogInfo(string.Format(
+                            "Deferred bridge hash mismatch (count={0}/{1}, hash={2:X8}/{3:X8}); auto-resync #{4}.",
+                            currentLinks.Count, _expectedRemoteLinkCount, localHash, _expectedRemoteStateHash, AutoResyncCount));
+                    }
+                }
+            }
+        }
+
         public void CancelAutoReconnect()
         {
             _autoReconnectActive = false;
@@ -748,10 +982,219 @@ namespace BcpLanCoop
                 return;
             }
             AddWorldPing(worldPos, GetEffectivePlayerName(), true);
+            PlayCoopAudioCue(0);
             if (IsConnected)
             {
                 Transport.Send(PacketCodec.BuildWorldPing(worldPos.x, worldPos.y));
             }
+        }
+
+        private void RebuildDiscoveredHostLabels()
+        {
+            if (_cachedDiscoveredHosts == null || _cachedDiscoveredHosts.Count == 0)
+            {
+                _cachedDiscoveredHostLabels = new string[0];
+                return;
+            }
+            int count = Math.Min(_cachedDiscoveredHosts.Count, 4);
+            string[] labels = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                DiscoveredHost h = _cachedDiscoveredHosts[i];
+                labels[i] = string.IsNullOrEmpty(h.LevelName)
+                    ? ("Join " + h.HostName + " (" + h.Ip + ":" + h.TcpPort + ")")
+                    : ("Join " + h.HostName + " (" + h.Ip + ":" + h.TcpPort + ") [" + h.LevelName + "]");
+            }
+            _cachedDiscoveredHostLabels = labels;
+        }
+
+        private void TryJumpCameraToPartner()
+        {
+            ViewCamera vc = GetViewCamera();
+            if (vc == null) return;
+
+            bool hasTarget = false;
+            Vector2 target = Vector2.zero;
+            float now = Time.unscaledTime;
+
+            if (_activeWorldPings != null && _activeWorldPings.Count > 0)
+            {
+                for (int i = _activeWorldPings.Count - 1; i >= 0; i--)
+                {
+                    WorldPingMarker m = _activeWorldPings[i];
+                    if (!m.IsLocal && now - m.CreatedTime <= 2.5f)
+                    {
+                        target = m.WorldPos;
+                        hasTarget = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!hasTarget && _remoteCursorVisible)
+            {
+                target = _remoteCursorDisplayWorld;
+                hasTarget = true;
+            }
+
+            if (!hasTarget)
+            {
+                ShowToast("Partner cursor not visible", GetRemoteRoleColor(), 1.8f);
+                return;
+            }
+
+            _cameraLerpStart = vc.GetFocusPoint();
+            _cameraLerpTarget = target;
+            _cameraLerpElapsed = 0f;
+            _cameraLerpActive = true;
+            ShowToast("Jumped to " + (_remotePlayerName ?? "Friend"), GetRemoteRoleColor(), 1.8f);
+        }
+
+        private void UpdateCameraLerp()
+        {
+            if (!_cameraLerpActive) return;
+
+            if (!IsInPlayableLevel()
+                || Input.GetMouseButton(1)
+                || Input.GetMouseButton(2)
+                || Input.GetKey(KeyCode.W)
+                || Input.GetKey(KeyCode.A)
+                || Input.GetKey(KeyCode.S)
+                || Input.GetKey(KeyCode.D)
+                || Input.GetKey(KeyCode.UpArrow)
+                || Input.GetKey(KeyCode.DownArrow)
+                || Input.GetKey(KeyCode.LeftArrow)
+                || Input.GetKey(KeyCode.RightArrow))
+            {
+                _cameraLerpActive = false;
+                return;
+            }
+
+            ViewCamera vc = GetViewCamera();
+            if (vc == null)
+            {
+                _cameraLerpActive = false;
+                return;
+            }
+
+            _cameraLerpElapsed += Time.unscaledDeltaTime;
+            float t = Mathf.Clamp01(_cameraLerpElapsed / CameraLerpDuration);
+            float smooth = t * t * (3f - 2f * t);
+            vc.SetFocusPoint(Vector2.Lerp(_cameraLerpStart, _cameraLerpTarget, smooth));
+
+            if (t >= 1f)
+            {
+                _cameraLerpActive = false;
+            }
+        }
+
+        private void EnsureAudioResources()
+        {
+            if (_audioInitialized) return;
+            _audioInitialized = true;
+            try
+            {
+                byte[] pingWav = CreateTwoToneWavBytes(880f, 1174.66f, 0.045f, 0.065f, 0.18f);
+                byte[] connectWav = CreateTwoToneWavBytes(523.25f, 659.25f, 0.075f, 0.095f, 0.18f);
+                byte[] disconnectWav = CreateTwoToneWavBytes(440f, 329.63f, 0.075f, 0.095f, 0.18f);
+                _pingWavHandle = GCHandle.Alloc(pingWav, GCHandleType.Pinned);
+                _connectWavHandle = GCHandle.Alloc(connectWav, GCHandleType.Pinned);
+                _disconnectWavHandle = GCHandle.Alloc(disconnectWav, GCHandleType.Pinned);
+            }
+            catch
+            {
+            }
+        }
+
+        private static byte[] CreateTwoToneWavBytes(float freq1, float freq2, float dur1, float dur2, float volume)
+        {
+            const int sampleRate = 44100;
+            int n1 = Math.Max(1, Mathf.RoundToInt(dur1 * sampleRate));
+            int n2 = Math.Max(1, Mathf.RoundToInt(dur2 * sampleRate));
+            int total = n1 + n2;
+            int dataBytes = total * 2;
+            byte[] wav = new byte[44 + dataBytes];
+
+            using (MemoryStream ms = new MemoryStream(wav))
+            using (BinaryWriter bw = new BinaryWriter(ms))
+            {
+                bw.Write((byte)'R'); bw.Write((byte)'I'); bw.Write((byte)'F'); bw.Write((byte)'F');
+                bw.Write(36 + dataBytes);
+                bw.Write((byte)'W'); bw.Write((byte)'A'); bw.Write((byte)'V'); bw.Write((byte)'E');
+                bw.Write((byte)'f'); bw.Write((byte)'m'); bw.Write((byte)'t'); bw.Write((byte)' ');
+                bw.Write(16);
+                bw.Write((short)1);
+                bw.Write((short)1);
+                bw.Write(sampleRate);
+                bw.Write(sampleRate * 2);
+                bw.Write((short)2);
+                bw.Write((short)16);
+                bw.Write((byte)'d'); bw.Write((byte)'a'); bw.Write((byte)'t'); bw.Write((byte)'a');
+                bw.Write(dataBytes);
+
+                float twoPi = 6.2831853f;
+                for (int i = 0; i < n1; i++)
+                {
+                    float t = (float)i / sampleRate;
+                    float s = Mathf.Sin(twoPi * freq1 * t) * ComputeEnvelope(i, n1) * volume;
+                    bw.Write((short)Mathf.Clamp(Mathf.RoundToInt(s * 32767f), -32767, 32767));
+                }
+                for (int i = 0; i < n2; i++)
+                {
+                    float t = (float)i / sampleRate;
+                    float s = Mathf.Sin(twoPi * freq2 * t) * ComputeEnvelope(i, n2) * volume;
+                    bw.Write((short)Mathf.Clamp(Mathf.RoundToInt(s * 32767f), -32767, 32767));
+                }
+            }
+
+            return wav;
+        }
+
+        private static float ComputeEnvelope(int index, int length)
+        {
+            if (length <= 1) return 1f;
+            float frac = (float)index / (length - 1);
+            float attack = Mathf.Clamp01(frac / 0.12f);
+            float release = Mathf.Clamp01((1f - frac) / 0.25f);
+            return attack * release;
+        }
+
+        private void PlayCoopAudioCue(int cueType)
+        {
+            if (Plugin.CfgCoopAudioCues != null && !Plugin.CfgCoopAudioCues.Value)
+            {
+                return;
+            }
+            try
+            {
+                EnsureAudioResources();
+                GCHandle h = cueType == 0 ? _pingWavHandle : (cueType == 1 ? _connectWavHandle : _disconnectWavHandle);
+                if (h.IsAllocated)
+                {
+                    PlaySound(h.AddrOfPinnedObject(), IntPtr.Zero, SndMemory | SndAsync | SndNoDefault);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private void DestroyAudioResources()
+        {
+            try
+            {
+                if (_audioInitialized)
+                {
+                    PlaySound(IntPtr.Zero, IntPtr.Zero, 0u);
+                }
+            }
+            catch
+            {
+            }
+            if (_pingWavHandle.IsAllocated) _pingWavHandle.Free();
+            if (_connectWavHandle.IsAllocated) _connectWavHandle.Free();
+            if (_disconnectWavHandle.IsAllocated) _disconnectWavHandle.Free();
+            _audioInitialized = false;
         }
 
         private void AddWorldPing(Vector2 worldPos, string senderName, bool isLocal)
@@ -783,7 +1226,7 @@ namespace BcpLanCoop
 
         public void NotifyPauseStateChanged(bool paused, bool reset)
         {
-            if (!IsConnected || IsApplyingRemoteState || IsClientTransitioningLevel() || _awaitingInitialLevelSync)
+            if (!IsConnected || IsApplyingRemoteState || IsClientTransitioningLevel() || _awaitingInitialLevelSync || !IsInPlayableLevel())
             {
                 return;
             }
@@ -828,6 +1271,8 @@ namespace BcpLanCoop
             _awaitingSyncRetries = 0;
             _isLoadingRemoteLevel = false;
             _pendingInitialLevelState = -1;
+            _pendingJoinPaused = false;
+            _hasPendingHashCheck = false;
             _bridgeDirty = false;
             _bridgeDirtyTimer = 0f;
             _editorObjectsDirty = false;
@@ -839,6 +1284,7 @@ namespace BcpLanCoop
             _lastSentGhostsEmpty = true;
             _remoteGhosts.Clear();
             _activeWorldPings.Clear();
+            _remoteEditFlashes.Clear();
             ForcedSteelTrackMode = BuildTrackMode.Auto;
             LastSyncedDriveDifficulty = 0;
         }
@@ -865,6 +1311,9 @@ namespace BcpLanCoop
             _lastSentGhosts.Clear();
             _lastSentGhostsEmpty = true;
             _activeWorldPings.Clear();
+            _remoteEditFlashes.Clear();
+            _hasPendingHashCheck = false;
+            _pendingJoinPaused = false;
             _hostWasInPlayableLevel = true;
 
             if (!IsHost || !IsConnected) return;
@@ -898,6 +1347,9 @@ namespace BcpLanCoop
             _lastSentGhostsEmpty = true;
             _remoteGhosts.Clear();
             _activeWorldPings.Clear();
+            _remoteEditFlashes.Clear();
+            _hasPendingHashCheck = false;
+            _pendingJoinPaused = false;
             LastSyncedDriveDifficulty = 0;
 
             if (IsHost && IsConnected)
@@ -916,6 +1368,8 @@ namespace BcpLanCoop
             _lastSentGhosts.Clear();
             _lastSentGhostsEmpty = true;
             _activeWorldPings.Clear();
+            _remoteEditFlashes.Clear();
+            _hasPendingHashCheck = false;
             _bridgeDirty = false;
             _bridgeDirtyTimer = 0f;
             _editorObjectsDirty = false;
@@ -970,10 +1424,20 @@ namespace BcpLanCoop
         private void HandlePeerConnected()
         {
             _lastError = string.Empty;
+            _wasPeerConnected = true;
+            PlayCoopAudioCue(1);
             CancelAutoReconnect();
             _manualDisconnectOrMismatch = false;
+            IsSuppressingStateSync = false;
+            AutoResyncCount = 0;
+            _hasPendingHashCheck = false;
+            _pendingJoinPaused = false;
+            _lastHostLevelName = string.Empty;
+            _remoteCursorStep = 0;
+            _remoteCursorTimer = 0f;
             _remoteGhosts.Clear();
             _activeWorldPings.Clear();
+            _remoteEditFlashes.Clear();
             _remoteCursorVisible = false;
             _remotePlayerName = "Friend";
             _lastBridgeBytes = null;
@@ -1073,11 +1537,24 @@ namespace BcpLanCoop
         private void HandlePeerDisconnected(string reason)
         {
             _lastError = reason ?? string.Empty;
+            if (_wasPeerConnected || Transport.LastDisconnectWasUnexpected)
+            {
+                PlayCoopAudioCue(2);
+            }
+            _wasPeerConnected = false;
             ShowToast(string.IsNullOrEmpty(reason) ? "Disconnected" : reason, new Color(1f, 0.42f, 0.35f, 1f), 3.0f);
+            IsSuppressingStateSync = false;
+            AutoResyncCount = 0;
+            _hasPendingHashCheck = false;
+            _pendingJoinPaused = false;
+            _lastHostLevelName = string.Empty;
+            _remoteCursorStep = 0;
+            _remoteCursorTimer = 0f;
             _remoteCursorVisible = false;
             _remotePlayerName = "Friend";
             _remoteGhosts.Clear();
             _activeWorldPings.Clear();
+            _remoteEditFlashes.Clear();
             DestroyFrames(ref _remoteCursorFrames);
             _remoteCursorSeq = null;
             _remoteCursorDurations = null;
@@ -1132,6 +1609,7 @@ namespace BcpLanCoop
                 else
                 {
                     _autoReconnectActive = false;
+                    _lastError = "Auto-reconnect failed after " + MaxAutoReconnectAttempts + " attempts";
                 }
             }
             else if (_manualDisconnectOrMismatch)
@@ -1207,9 +1685,11 @@ namespace BcpLanCoop
 
                                 if (!string.IsNullOrEmpty(hostLevel))
                                 {
+                                    _lastHostLevelName = hostLevel;
                                     _pendingExitToMenu = false;
                                     _pendingInitialLevelState = hostState;
                                     _pendingInitialDifficulty = hostDiff;
+                                    _pendingJoinPaused = (LevelState)hostState == LevelState.Pause;
                                     _hostUnlockedTargets.Add(hostLevel);
 
                                     if (IsInPlayableLevel() && string.Equals(GetCurrentLevelName(), hostLevel, StringComparison.OrdinalIgnoreCase))
@@ -1230,11 +1710,18 @@ namespace BcpLanCoop
                                 }
                                 else if (IsInPlayableLevel() || _isLoadingRemoteLevel)
                                 {
+                                    _lastHostLevelName = string.Empty;
                                     _pendingEnterLevelName = null;
                                     _awaitingInitialLevelSync = false;
                                     _pendingInitialLevelState = -1;
+                                    _pendingJoinPaused = false;
                                     _pendingExitToMenu = true;
                                     ClientExitToMenu();
+                                }
+                                else
+                                {
+                                    _lastHostLevelName = string.Empty;
+                                    _pendingJoinPaused = false;
                                 }
                             }
                             else if (IsHost && IsInPlayableLevel())
@@ -1258,8 +1745,10 @@ namespace BcpLanCoop
                             string levelName = br.ReadString();
                             if (!IsClient || string.IsNullOrEmpty(levelName)) return;
 
+                            _lastHostLevelName = levelName;
                             _pendingExitToMenu = false;
                             _pendingInitialLevelState = -1;
+                            _pendingJoinPaused = false;
                             _hostUnlockedTargets.Add(levelName);
 
                             if (IsInPlayableLevel() && string.Equals(GetCurrentLevelName(), levelName, StringComparison.OrdinalIgnoreCase))
@@ -1283,12 +1772,15 @@ namespace BcpLanCoop
                     case PacketType.ExitToMenu:
                         {
                             if (!IsClient) return;
+                            _lastHostLevelName = string.Empty;
                             _pendingEnterLevelName = null;
                             _awaitingInitialLevelSync = false;
                             _awaitingSyncTimer = 0f;
                             _awaitingSyncRetries = 0;
                             _isLoadingRemoteLevel = false;
                             _pendingInitialLevelState = -1;
+                            _pendingJoinPaused = false;
+                            _hasPendingHashCheck = false;
                             _bridgeDirty = false;
                             _bridgeDirtyTimer = 0f;
                             _editorObjectsDirty = false;
@@ -1336,6 +1828,11 @@ namespace BcpLanCoop
                                 {
                                     ApplyRemoteStateCommand(initialState, initialDiff, true);
                                 }
+                            }
+                            if (_pendingJoinPaused)
+                            {
+                                _pendingJoinPaused = false;
+                                ApplyRemotePauseCommand(true, false);
                             }
                             break;
                         }
@@ -1402,6 +1899,7 @@ namespace BcpLanCoop
                             if (!float.IsNaN(wx) && !float.IsInfinity(wx) && !float.IsNaN(wy) && !float.IsInfinity(wy))
                             {
                                 AddWorldPing(new Vector2(wx, wy), _remotePlayerName, false);
+                                PlayCoopAudioCue(0);
                             }
                             break;
                         }
@@ -1586,6 +2084,8 @@ namespace BcpLanCoop
                 }
 
                 uint stateHash = ComputeBridgeStateHash(current);
+                _lastLocalDeltaTime = Time.unscaledTime;
+                _hasPendingHashCheck = false;
                 Transport.Send(PacketCodec.BuildBridgeDelta(added, remainingKnown, current.Count, stateHash));
             }
             catch (Exception ex)
@@ -1686,6 +2186,7 @@ namespace BcpLanCoop
                                 }
                                 bc.RemoveLink(match, false);
                                 match.DestroyElement(false);
+                                RecordRemoteEditFlash(new Vector2(rem.FromX, rem.FromY), new Vector2(rem.ToX, rem.ToY), false);
                                 changed = true;
                             }
                             RemoveFromKnownLinks(rem);
@@ -1729,6 +2230,7 @@ namespace BcpLanCoop
                                     snapLinks.Add(created);
                                     snapRecs.Add(createdRec);
                                     AddToKnownLinksIfMissing(createdRec);
+                                    RecordRemoteEditFlash(new Vector2(createdRec.FromX, createdRec.FromY), new Vector2(createdRec.ToX, createdRec.ToY), true);
                                     changed = true;
                                     passProgress = true;
                                 }
@@ -1759,8 +2261,9 @@ namespace BcpLanCoop
                     IsApplyingRemoteBridge = false;
                 }
 
-                if (!_bridgeDirty && (unplacedCount > 0 || finalLinkCount != expectedLinkCount || finalHash != stateHash))
+                if (unplacedCount > 0 && !_bridgeDirty)
                 {
+                    _hasPendingHashCheck = false;
                     if (Time.unscaledTime - _lastAutoResyncTime >= 1.0f)
                     {
                         _lastAutoResyncTime = Time.unscaledTime;
@@ -1770,10 +2273,17 @@ namespace BcpLanCoop
                         if (Plugin.Log != null)
                         {
                             Plugin.Log.LogInfo(string.Format(
-                                "Bridge delta mismatch (unplaced={0}, count={1}/{2}, hash={3:X8}/{4:X8}); auto-resync #{5}.",
+                                "Bridge delta unplaced links (unplaced={0}, count={1}/{2}, hash={3:X8}/{4:X8}); auto-resync #{5}.",
                                 unplacedCount, finalLinkCount, expectedLinkCount, finalHash, stateHash, AutoResyncCount));
                         }
                     }
+                }
+                else
+                {
+                    _lastRemoteDeltaTime = Time.unscaledTime;
+                    _expectedRemoteLinkCount = expectedLinkCount;
+                    _expectedRemoteStateHash = stateHash;
+                    _hasPendingHashCheck = true;
                 }
             }
             catch (Exception ex)
@@ -2034,8 +2544,7 @@ namespace BcpLanCoop
                 byte[] bytes;
                 using (MemoryStream ms = new MemoryStream())
                 {
-                    BridgeConstructorSerializer ser = new BridgeConstructorSerializer();
-                    ser.SerializeWithLengthPrefix(ms, obj, typeof(SerializedLevelEditorObjects), PrefixStyle.Base128, 0);
+                    SharedEditorSerializer.SerializeWithLengthPrefix(ms, obj, typeof(SerializedLevelEditorObjects), PrefixStyle.Base128, 0);
                     bytes = ms.ToArray();
                 }
 
@@ -2073,8 +2582,7 @@ namespace BcpLanCoop
                 SerializedLevelEditorObjects deserialized;
                 using (MemoryStream ms = new MemoryStream(bytes))
                 {
-                    BridgeConstructorSerializer ser = new BridgeConstructorSerializer();
-                    deserialized = ser.DeserializeWithLengthPrefix(ms, null, typeof(SerializedLevelEditorObjects), PrefixStyle.Base128, 0) as SerializedLevelEditorObjects;
+                    deserialized = SharedEditorSerializer.DeserializeWithLengthPrefix(ms, null, typeof(SerializedLevelEditorObjects), PrefixStyle.Base128, 0) as SerializedLevelEditorObjects;
                 }
 
                 LevelEditorObjectAdder adder = UnityEngine.Object.FindFirstObjectByType<LevelEditorObjectAdder>();
@@ -2285,6 +2793,8 @@ namespace BcpLanCoop
                 _lastSentGhostsEmpty = true;
                 _remoteGhosts.Clear();
                 _activeWorldPings.Clear();
+                _remoteEditFlashes.Clear();
+                _hasPendingHashCheck = false;
                 ForcedSteelTrackMode = BuildTrackMode.Auto;
                 _awaitingInitialLevelSync = true;
                 _awaitingSyncTimer = 0f;
@@ -2364,6 +2874,9 @@ namespace BcpLanCoop
                 _lastSentGhostsEmpty = true;
                 _remoteGhosts.Clear();
                 _activeWorldPings.Clear();
+                _remoteEditFlashes.Clear();
+                _hasPendingHashCheck = false;
+                _pendingJoinPaused = false;
                 ForcedSteelTrackMode = BuildTrackMode.Auto;
                 LastSyncedDriveDifficulty = 0;
 
@@ -2565,6 +3078,7 @@ namespace BcpLanCoop
         {
             GUI.depth = -1000;
             EnsureGuiStyles();
+            DrawRemoteEditFlashes();
             DrawRemoteBuildPreview();
             DrawWorldPings();
             DrawRemoteCursor();
@@ -2676,9 +3190,11 @@ namespace BcpLanCoop
 
             GUI.color = prevColor;
 
-            if (_cachedWindowTitle == null)
+            KeyCode titleKey = Plugin.CfgToggleKey != null ? Plugin.CfgToggleKey.Value : KeyCode.F8;
+            if (_cachedWindowTitle == null || _cachedToggleKeyForTitle != titleKey)
             {
-                _cachedWindowTitle = "BCP LAN Co-op v" + Plugin.PluginVersion + " (F8)";
+                _cachedToggleKeyForTitle = titleKey;
+                _cachedWindowTitle = "BCP LAN Co-op v" + Plugin.PluginVersion + " (" + titleKey + ")";
             }
             GUI.Label(new Rect(r.x + 10f, r.y + 3f, r.width - 44f, 22f), _cachedWindowTitle, _headerLabelStyle);
 
@@ -2808,11 +3324,38 @@ namespace BcpLanCoop
 
         private void DrawWindowContents(Rect r)
         {
-            float x = r.x + 12f;
-            float w = r.width - 24f;
-            float y = r.y + 34f;
+            const float headerH = 28f;
+            float viewH = Mathf.Max(120f, r.height - headerH);
+            bool needScroll = _lastWindowContentHeight > viewH + 0.5f;
 
-            GUI.Label(new Rect(x, y, w, 20f), "Status: " + Transport.StatusText);
+            float x;
+            float w;
+            float y;
+            if (needScroll)
+            {
+                Rect viewRect = new Rect(r.x, r.y + headerH, r.width, viewH);
+                Rect contentRect = new Rect(0f, 0f, r.width - 18f, _lastWindowContentHeight);
+                _windowScrollPos = GUI.BeginScrollView(viewRect, _windowScrollPos, contentRect, false, true);
+                x = 12f;
+                w = r.width - 40f;
+                y = 6f;
+            }
+            else
+            {
+                _windowScrollPos = Vector2.zero;
+                x = r.x + 12f;
+                w = r.width - 24f;
+                y = r.y + 34f;
+            }
+            float startY = y;
+
+            string statusSrc = Transport.StatusText ?? string.Empty;
+            if (!string.Equals(statusSrc, _cachedStatusSource, StringComparison.Ordinal))
+            {
+                _cachedStatusSource = statusSrc;
+                _cachedStatusLabel = "Status: " + statusSrc;
+            }
+            GUI.Label(new Rect(x, y, w, 20f), _cachedStatusLabel);
             y += 20f;
 
             if (IsConnected)
@@ -2834,11 +3377,16 @@ namespace BcpLanCoop
 
             if (_autoReconnectActive)
             {
-                float remain = Mathf.Max(0f, _autoReconnectNextTime - Time.unscaledTime);
-                string reconText = "Reconnecting (" + _autoReconnectAttempt + "/" + MaxAutoReconnectAttempts + ") in " + Mathf.CeilToInt(remain) + "s...";
+                int remainSec = Mathf.CeilToInt(Mathf.Max(0f, _autoReconnectNextTime - Time.unscaledTime));
+                if (_autoReconnectAttempt != _cachedReconAttempt || remainSec != _cachedReconRemainSec)
+                {
+                    _cachedReconAttempt = _autoReconnectAttempt;
+                    _cachedReconRemainSec = remainSec;
+                    _cachedReconText = "Reconnecting (" + _autoReconnectAttempt + "/" + MaxAutoReconnectAttempts + ") in " + remainSec + "s...";
+                }
                 Color prevColor = GUI.color;
                 GUI.color = new Color(1f, 0.82f, 0.3f, 1f);
-                GUI.Label(new Rect(x, y, w - 72f, 22f), reconText);
+                GUI.Label(new Rect(x, y, w - 72f, 22f), _cachedReconText);
                 GUI.color = prevColor;
                 if (GUI.Button(new Rect(x + w - 68f, y, 68f, 22f), "Cancel"))
                 {
@@ -2886,6 +3434,9 @@ namespace BcpLanCoop
                     if (int.TryParse(_portInput, out port) && port >= 1 && port <= 65535)
                     {
                         FlushPendingPlayerName();
+                        CancelAutoReconnect();
+                        _manualDisconnectOrMismatch = true;
+                        _autoReconnectIp = string.Empty;
                         if (Plugin.CfgPort != null) Plugin.CfgPort.Value = port;
                         _lastError = string.Empty;
                         _cachedLanIps = LanTransport.GetLocalLanIPv4s();
@@ -2924,22 +3475,19 @@ namespace BcpLanCoop
                 }
                 y += 28f;
 
-                // LAN auto-discovery host list
+                // LAN auto-discovery host list (cached, zero per-OnGUI lock/alloc)
                 if ((Plugin.CfgLanDiscovery == null || Plugin.CfgLanDiscovery.Value) && !IsConnected)
                 {
-                    List<DiscoveredHost> hosts = _lanDiscovery.GetDiscoveredHosts();
+                    List<DiscoveredHost> hosts = _cachedDiscoveredHosts;
                     if (hosts != null && hosts.Count > 0)
                     {
                         GUI.Label(new Rect(x, y, w, 18f), "LAN Hosts Found:", _smallLabelStyle);
                         y += 19f;
-                        int maxHosts = Math.Min(hosts.Count, 4);
+                        int maxHosts = Math.Min(hosts.Count, _cachedDiscoveredHostLabels.Length);
                         for (int i = 0; i < maxHosts; i++)
                         {
                             DiscoveredHost h = hosts[i];
-                            string btnLabel = string.IsNullOrEmpty(h.LevelName)
-                                ? ("Join " + h.HostName + " (" + h.Ip + ":" + h.TcpPort + ")")
-                                : ("Join " + h.HostName + " (" + h.Ip + ":" + h.TcpPort + ") [" + h.LevelName + "]");
-                            if (GUI.Button(new Rect(x, y, w, 22f), btnLabel))
+                            if (GUI.Button(new Rect(x, y, w, 22f), _cachedDiscoveredHostLabels[i]))
                             {
                                 FlushPendingPlayerName();
                                 _ipInput = h.Ip;
@@ -2956,6 +3504,11 @@ namespace BcpLanCoop
                             y += 24f;
                         }
                     }
+                    else if (_lanDiscovery.IsDiscoveryRunning)
+                    {
+                        GUI.Label(new Rect(x, y, w, 18f), "Scanning LAN for hosts...", _smallLabelStyle);
+                        y += 20f;
+                    }
                 }
 
                 DrawLanIpRows(x, w, ref y, false);
@@ -2968,8 +3521,22 @@ namespace BcpLanCoop
                 }
 
                 string levelDisplay = IsInPlayableLevel() ? GetCurrentLevelName() : "Main Menu";
-                GUI.Label(new Rect(x, y, w, 20f), "Level: " + levelDisplay);
+                if (!string.Equals(levelDisplay, _cachedLevelSource, StringComparison.Ordinal))
+                {
+                    _cachedLevelSource = levelDisplay;
+                    _cachedLevelLabel = "Level: " + levelDisplay;
+                }
+                GUI.Label(new Rect(x, y, w, 20f), _cachedLevelLabel);
                 y += 22f;
+
+                if (IsClient && IsConnected && !IsInPlayableLevel() && !string.IsNullOrEmpty(_lastHostLevelName))
+                {
+                    if (GUI.Button(new Rect(x, y, w, 24f), "Rejoin Host Level"))
+                    {
+                        RejoinHostLevel();
+                    }
+                    y += 28f;
+                }
 
                 if (IsConnected && IsInPlayableLevel())
                 {
@@ -3076,6 +3643,12 @@ namespace BcpLanCoop
                     if (v != Plugin.CfgShowCoopHud.Value) Plugin.CfgShowCoopHud.Value = v;
                     y += 21f;
                 }
+                if (Plugin.CfgCoopAudioCues != null)
+                {
+                    bool v = GUI.Toggle(new Rect(x + 6f, y, w - 6f, 20f), Plugin.CfgCoopAudioCues.Value, " Co-op audio cues");
+                    if (v != Plugin.CfgCoopAudioCues.Value) Plugin.CfgCoopAudioCues.Value = v;
+                    y += 21f;
+                }
                 if (Plugin.CfgAutoReconnect != null)
                 {
                     bool v = GUI.Toggle(new Rect(x + 6f, y, w - 6f, 20f), Plugin.CfgAutoReconnect.Value, " Auto-reconnect on unexpected drop");
@@ -3110,19 +3683,45 @@ namespace BcpLanCoop
             }
 
             KeyCode toggleKey = Plugin.CfgToggleKey != null ? Plugin.CfgToggleKey.Value : KeyCode.F8;
-            if (toggleKey != _cachedToggleKeyForHint || _cachedToggleHint == null)
+            KeyCode pingKey = Plugin.CfgPingKey != null ? Plugin.CfgPingKey.Value : KeyCode.Mouse2;
+            KeyCode jumpKey = Plugin.CfgJumpToPartnerKey != null ? Plugin.CfgJumpToPartnerKey.Value : KeyCode.G;
+            if (toggleKey != _cachedToggleKeyForHint
+                || pingKey != _cachedPingKeyForHint
+                || jumpKey != _cachedJumpKeyForHint
+                || _cachedToggleHint == null)
             {
                 _cachedToggleKeyForHint = toggleKey;
-                _cachedToggleHint = "Press " + toggleKey + " to hide/show | [/] Speed | P Ping";
+                _cachedPingKeyForHint = pingKey;
+                _cachedJumpKeyForHint = jumpKey;
+                _cachedToggleHint = FormatKeyLabel(toggleKey) + " Menu | [/] Speed | " + FormatKeyLabel(pingKey) + " Ping | " + FormatKeyLabel(jumpKey) + " Jump";
             }
             GUI.Label(new Rect(x, y, w, 18f), _cachedToggleHint, _smallLabelStyle);
             y += 22f;
 
-            float desiredHeight = Mathf.Max(WindowMinHeight, y - r.y + 6f);
+            if (needScroll)
+            {
+                GUI.EndScrollView();
+            }
+
+            float contentHeight = (y - startY) + 12f;
+            _lastWindowContentHeight = contentHeight;
+            float maxWindowHeight = Mathf.Max(220f, Screen.height - 24f);
+            float desiredHeight = Mathf.Min(Mathf.Max(WindowMinHeight, headerH + contentHeight), maxWindowHeight);
             if (Mathf.Abs(_windowRect.height - desiredHeight) > 0.5f)
             {
                 _windowRect.height = desiredHeight;
                 ClampWindowToScreen();
+            }
+        }
+
+        private static string FormatKeyLabel(KeyCode key)
+        {
+            switch (key)
+            {
+                case KeyCode.Mouse0: return "LMB";
+                case KeyCode.Mouse1: return "RMB";
+                case KeyCode.Mouse2: return "MMB";
+                default: return key.ToString();
             }
         }
 
@@ -3707,7 +4306,7 @@ namespace BcpLanCoop
                     {
                         _cachedHudName = rName;
                         _cachedHudRtt = rtt;
-                        _cachedHudConnectedText = rtt >= 0 ? (rName + " (" + rtt + "ms)") : rName;
+                        _cachedHudConnectedText = rtt >= 0 ? (rName + " (" + rtt + "ms)") : (rName + " (--)");
                     }
                     pillText = _cachedHudConnectedText;
                     dotColor = new Color(0.25f, 0.92f, 0.42f, 1f);
@@ -3715,7 +4314,12 @@ namespace BcpLanCoop
                 }
                 else if (_autoReconnectActive)
                 {
-                    pillText = "Reconnecting " + _autoReconnectAttempt + "/" + MaxAutoReconnectAttempts + "...";
+                    if (_autoReconnectAttempt != _cachedHudReconAttempt || string.IsNullOrEmpty(_cachedHudReconText))
+                    {
+                        _cachedHudReconAttempt = _autoReconnectAttempt;
+                        _cachedHudReconText = "Reconnecting " + _autoReconnectAttempt + "/" + MaxAutoReconnectAttempts + "...";
+                    }
+                    pillText = _cachedHudReconText;
                     dotColor = new Color(1f, 0.78f, 0.2f, 1f);
                     accentColor = dotColor;
                 }
@@ -3848,8 +4452,14 @@ namespace BcpLanCoop
                     GUI.DrawTexture(new Rect(cx - pulseR, cy - pulseR, pulseR * 2f, pulseR * 2f), _pingRingTex);
                     GUI.DrawTexture(new Rect(cx - 3f, cy - 3f, 6f, 6f), _cursorTex);
 
-                    float lx = cx > Screen.width * 0.5f ? (cx - 120f) : (cx + 14f);
-                    DrawShadowedLabel(new Rect(lx, cy - 10f, 110f, 20f), m.SenderName ?? "Ping", roleColor);
+                    string pingLabel = m.SenderName ?? "Ping";
+                    _measureContent.text = pingLabel;
+                    Vector2 psz = GUI.skin.label.CalcSize(_measureContent);
+                    float boxW = psz.x + 14f;
+                    float lx = cx > Screen.width * 0.5f ? (cx - boxW - 14f) : (cx + 14f);
+                    float ly = Mathf.Clamp(cy - 10f, 8f, Screen.height - 28f);
+                    lx = Mathf.Clamp(lx, 8f, Screen.width - boxW - 8f);
+                    DrawShadowedLabel(new Rect(lx, ly, boxW, 20f), pingLabel, roleColor);
                 }
                 else
                 {
@@ -3869,6 +4479,65 @@ namespace BcpLanCoop
                 }
             }
 
+            GUI.color = prevColor;
+        }
+
+        private void DrawRemoteEditFlashes()
+        {
+            if (Event.current == null || Event.current.type != EventType.Repaint)
+            {
+                return;
+            }
+            if (_remoteEditFlashes == null || _remoteEditFlashes.Count == 0 || !IsInPlayableLevel())
+            {
+                return;
+            }
+
+            ViewCamera vc = GetViewCamera();
+            if (vc == null) return;
+
+            EnsureCursorTex();
+
+            Color prevColor = GUI.color;
+            Matrix4x4 prevMatrix = GUI.matrix;
+            float now = Time.unscaledTime;
+            const float lifetime = 1.1f;
+            Color addColor = GetRemoteRoleColor();
+            Color removeColor = new Color(1f, 0.3f, 0.25f, 1f);
+
+            for (int i = 0; i < _remoteEditFlashes.Count; i++)
+            {
+                RemoteEditFlash f = _remoteEditFlashes[i];
+                float age = now - f.CreatedTime;
+                if (age < 0f || age > lifetime) continue;
+
+                Vector2 s0 = vc.WorldToScreen(BridgeController.PlaneToWorldCoord(f.From));
+                Vector2 s1 = vc.WorldToScreen(BridgeController.PlaneToWorldCoord(f.To));
+                if (float.IsNaN(s0.x) || float.IsNaN(s0.y) || float.IsNaN(s1.x) || float.IsNaN(s1.y)
+                    || float.IsInfinity(s0.x) || float.IsInfinity(s0.y) || float.IsInfinity(s1.x) || float.IsInfinity(s1.y))
+                {
+                    continue;
+                }
+
+                Vector2 p0 = new Vector2(s0.x, Screen.height - s0.y);
+                Vector2 p1 = new Vector2(s1.x, Screen.height - s1.y);
+                Vector2 delta = p1 - p0;
+                float len = Mathf.Sqrt(delta.x * delta.x + delta.y * delta.y);
+                if (len < 1f) continue;
+
+                float alpha = 1f - (age / lifetime);
+                alpha *= alpha;
+                Color baseCol = f.IsAdded ? addColor : removeColor;
+                float angle = Mathf.Atan2(delta.y, delta.x) * 57.29578f;
+
+                GUI.matrix = Matrix4x4.TRS(new Vector3(p0.x, p0.y, 0f), Quaternion.Euler(0f, 0f, angle), Vector3.one);
+                GUI.color = new Color(baseCol.r, baseCol.g, baseCol.b, 0.35f * alpha);
+                GUI.DrawTexture(new Rect(-2f, -6f, len + 4f, 12f), _cursorTex);
+                GUI.color = new Color(baseCol.r, baseCol.g, baseCol.b, 0.9f * alpha);
+                GUI.DrawTexture(new Rect(0f, -2.5f, len, 5f), _cursorTex);
+            }
+
+            GUI.matrix = prevMatrix;
             GUI.color = prevColor;
         }
 

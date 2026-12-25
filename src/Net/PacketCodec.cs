@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace BcpLanCoop.Net
@@ -180,14 +181,10 @@ namespace BcpLanCoop.Net
         public static byte[] BuildCursorPos(float worldX, float worldY, bool visible)
         {
             byte[] buf = new byte[10];
-            using (MemoryStream ms = new MemoryStream(buf, 0, buf.Length, true))
-            using (BinaryWriter bw = new BinaryWriter(ms, Encoding.UTF8))
-            {
-                bw.Write((byte)PacketType.CursorPos);
-                bw.Write(worldX);
-                bw.Write(worldY);
-                bw.Write(visible);
-            }
+            buf[0] = (byte)PacketType.CursorPos;
+            WriteSingleLE(buf, 1, worldX);
+            WriteSingleLE(buf, 5, worldY);
+            buf[9] = visible ? (byte)1 : (byte)0;
             return buf;
         }
 
@@ -330,22 +327,24 @@ namespace BcpLanCoop.Net
 
         public static byte[] BuildBuildPreview(IList<GhostLinkRecord> links)
         {
-            return Build(PacketType.BuildPreview, delegate(BinaryWriter bw)
+            int count = links != null ? Math.Min(links.Count, MaxGhostLinks) : 0;
+            byte[] buf = new byte[5 + count * 19];
+            buf[0] = (byte)PacketType.BuildPreview;
+            WriteInt32LE(buf, 1, count);
+            int offset = 5;
+            for (int i = 0; i < count; i++)
             {
-                int count = links != null ? Math.Min(links.Count, MaxGhostLinks) : 0;
-                bw.Write(count);
-                for (int i = 0; i < count; i++)
-                {
-                    GhostLinkRecord r = links[i];
-                    bw.Write((byte)r.Type);
-                    bw.Write(r.IsTrack);
-                    bw.Write(r.IsValid);
-                    bw.Write(r.FromX);
-                    bw.Write(r.FromY);
-                    bw.Write(r.ToX);
-                    bw.Write(r.ToY);
-                }
-            });
+                GhostLinkRecord r = links[i];
+                buf[offset] = (byte)r.Type;
+                buf[offset + 1] = r.IsTrack ? (byte)1 : (byte)0;
+                buf[offset + 2] = r.IsValid ? (byte)1 : (byte)0;
+                WriteSingleLE(buf, offset + 3, r.FromX);
+                WriteSingleLE(buf, offset + 7, r.FromY);
+                WriteSingleLE(buf, offset + 11, r.ToX);
+                WriteSingleLE(buf, offset + 15, r.ToY);
+                offset += 19;
+            }
+            return buf;
         }
 
         public static void ReadBuildPreview(BinaryReader br, out List<GhostLinkRecord> links)
@@ -419,13 +418,9 @@ namespace BcpLanCoop.Net
         public static byte[] BuildWorldPing(float wx, float wy)
         {
             byte[] buf = new byte[9];
-            using (MemoryStream ms = new MemoryStream(buf, 0, buf.Length, true))
-            using (BinaryWriter bw = new BinaryWriter(ms, Encoding.UTF8))
-            {
-                bw.Write((byte)PacketType.WorldPing);
-                bw.Write(wx);
-                bw.Write(wy);
-            }
+            buf[0] = (byte)PacketType.WorldPing;
+            WriteSingleLE(buf, 1, wx);
+            WriteSingleLE(buf, 5, wy);
             return buf;
         }
 
@@ -448,6 +443,30 @@ namespace BcpLanCoop.Net
         {
             paused = br.ReadBoolean();
             reset = br.ReadBoolean();
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        private struct FloatIntUnion
+        {
+            [FieldOffset(0)]
+            public float FloatValue;
+            [FieldOffset(0)]
+            public int IntValue;
+        }
+
+        private static void WriteInt32LE(byte[] buf, int offset, int value)
+        {
+            buf[offset] = (byte)(value & 0xFF);
+            buf[offset + 1] = (byte)((value >> 8) & 0xFF);
+            buf[offset + 2] = (byte)((value >> 16) & 0xFF);
+            buf[offset + 3] = (byte)((value >> 24) & 0xFF);
+        }
+
+        private static void WriteSingleLE(byte[] buf, int offset, float value)
+        {
+            FloatIntUnion u = new FloatIntUnion();
+            u.FloatValue = value;
+            WriteInt32LE(buf, offset, u.IntValue);
         }
 
         private static byte[] BuildInt64Fast(PacketType type, long value)
